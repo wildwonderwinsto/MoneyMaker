@@ -14,7 +14,15 @@
 import { and, asc, eq, gt, gte, inArray, sql } from "drizzle-orm";
 
 import type { Db } from "@/lib/db/client";
-import { cursors, follows, paperFills, paperPositions, signals, traders } from "@/lib/db/schema";
+import {
+  cursors,
+  follows,
+  paperAccounts,
+  paperFills,
+  paperPositions,
+  signals,
+  traders,
+} from "@/lib/db/schema";
 import { holdLease, type HeldLease } from "@/lib/lease";
 import { getBook, getCachedBook, getMidpoints, type OrderBook } from "@/lib/polymarket/clob";
 import {
@@ -252,7 +260,10 @@ export async function runTick(
     const cfg = await getRiskConfig(db);
     const account = await ensureDefaultAccount(db);
     const now = Math.floor(nowMs / 1000);
-    const leaders = await db.select().from(follows).where(eq(follows.enabled, true));
+    const leaders = await db
+      .select({ wallet: follows.wallet, weight: follows.weight })
+      .from(follows)
+      .where(eq(follows.enabled, true));
     stats.leaders = leaders.length;
     const followed = new Set(leaders.map((l) => l.wallet));
     const windDown = doCopy
@@ -263,7 +274,8 @@ export async function runTick(
       cfg,
       now,
       weights: new Map(leaders.map((l) => [l.wallet, l.weight])),
-      typicalStakes: await loadTypicalStakes(db, [...followed]),
+      // Only the copy phase sizes trades; housekeeping never reads typical stakes.
+      typicalStakes: doCopy ? await loadTypicalStakes(db, [...followed]) : new Map(),
       exitOnly: windDown.held,
       stats,
     };
@@ -319,7 +331,7 @@ export async function runStreamBatch(
   try {
     const wallets = [...new Set(trades.map((t) => t.wallet))];
     const leaders = await db
-      .select()
+      .select({ wallet: follows.wallet, weight: follows.weight })
       .from(follows)
       .where(and(eq(follows.enabled, true), inArray(follows.wallet, wallets)));
     stats.leaders = leaders.length;
@@ -414,11 +426,10 @@ async function pollLeaders(db: Db, ctx: EngineCtx, wallets: string[]) {
   // `start` is inclusive, so a trade that failed to record is fetched again next tick
   // (already-recorded ones are filtered out by id).
   for (const [wallet, ts] of maxTs) {
-    await setCursor(
-      db,
-      wallet,
-      Math.min(ts, failedAt.get(wallet) ?? Infinity, flagged.get(wallet) ?? Infinity),
-    );
+    const next = Math.min(ts, failedAt.get(wallet) ?? Infinity, flagged.get(wallet) ?? Infinity);
+    // `start` is inclusive, so the newest trade comes back every tick: without this check
+    // every leader's cursor was rewritten every tick (1.6M writes in 26 days).
+    if (next !== cursorOf.get(wallet)) await setCursor(db, wallet, next);
   }
 }
 
@@ -1206,7 +1217,12 @@ async function retrySkipped(db: Db, ctx: EngineCtx) {
   const followed = [...ctx.weights.keys()];
   if (followed.length === 0) return;
   // Still out of cash: no re-check can buy, so don't ask Polymarket for markets and books.
-  if (!hasCashToBuy((await loadAccountState(db, ctx.accountId)).cash, cfg)) return;
+  // Cash only: no need to load every open position (with titles and images) for it.
+  const [{ cash }] = await db
+    .select({ cash: paperAccounts.cash })
+    .from(paperAccounts)
+    .where(eq(paperAccounts.id, ctx.accountId));
+  if (!hasCashToBuy(cash, cfg)) return;
   const rows = await db
     .select()
     .from(signals)
@@ -1345,7 +1361,8 @@ async function settleAndMark(db: Db, ctx: EngineCtx) {
   const mids = await getMidpoints(live.map((p) => p.tokenId));
   for (const p of live) {
     const mid = mids.get(p.tokenId);
-    if (mid === undefined) continue;
+    // Unchanged price: skip the write (it also kept the Live page re-rendering for nothing).
+    if (mid === undefined || mid === p.currentPrice) continue;
     p.currentPrice = mid;
     await db
       .update(paperPositions)

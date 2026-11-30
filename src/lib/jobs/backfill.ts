@@ -6,7 +6,7 @@
  * status OPEN/REDEEMABLE (current_price 0) rather than CLOSED, so BOTH lists are
  * fetched — using CLOSED alone would hide most losses.
  */
-import { and, eq, gte, inArray, isNotNull, isNull, lt, notInArray, or, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, lt, notInArray, or, sql } from "drizzle-orm";
 
 import type { Db } from "@/lib/db/client";
 import {
@@ -19,6 +19,7 @@ import {
   traders,
   traderTrades,
 } from "@/lib/db/schema";
+import { resultRows } from "@/lib/lease";
 import { collect, getPositions, getUserPnl, paginate, type Position } from "@/lib/polymarket/data";
 import {
   gammaTime,
@@ -27,6 +28,7 @@ import {
   winnerIndex,
 } from "@/lib/polymarket/gamma";
 
+import { forgetInputs } from "./inputsCache";
 import { chunk, toDate, toEpoch } from "./util";
 
 export interface BackfillOptions {
@@ -86,26 +88,76 @@ export async function backfillPostPick(
     if (row.firstEntryAt && row.firstEntryAt.getTime() >= from * 1000) byToken.set(p.token_id, row);
   }
   const rows = [...byToken.values()];
-  if (keepOlder) {
-    // Post-pick rows are replaced (by start time, and by token in case a start time moved).
-    await db
-      .delete(traderPositions)
-      .where(
-        and(
-          eq(traderPositions.wallet, wallet),
-          gte(traderPositions.firstEntryAt, new Date(from * 1000)),
-        ),
-      );
-    for (const part of chunk([...byToken.keys()], 400)) {
-      await db
-        .delete(traderPositions)
-        .where(and(eq(traderPositions.wallet, wallet), inArray(traderPositions.tokenId, part)));
-    }
-  } else {
-    await db.delete(traderPositions).where(eq(traderPositions.wallet, wallet));
-  }
-  for (const part of chunk(rows, 400)) await db.insert(traderPositions).values(part);
+  // Post-pick rows are replaced: fetched ones updated in place (a start time that moved is
+  // updated too), and stored post-pick rows missing from the fetch removed. With keepOlder
+  // the pre-pick history stays; otherwise only the fetched rows remain. Updating in place
+  // (instead of delete + insert) leaves unchanged rows untouched and keeps `won`, so the
+  // table doesn't churn (it had bloated to 3x its data, measured 2026-11-29).
+  await upsertPositions(db, rows);
+  const keep = rows.map((r) => r.tokenId);
+  await db
+    .delete(traderPositions)
+    .where(
+      and(
+        eq(traderPositions.wallet, wallet),
+        keepOlder ? gte(traderPositions.firstEntryAt, new Date(from * 1000)) : undefined,
+        keep.length ? notInArray(traderPositions.tokenId, keep) : undefined,
+      ),
+    );
+  forgetInputs([wallet]);
   return rows.length;
+}
+
+/** Columns refreshed when a stored position is fetched again (the rest never change). */
+const POSITION_UPDATE_COLUMNS = [
+  "status",
+  "avg_price",
+  "size",
+  "shares_bought",
+  "total_cost",
+  "realized_pnl",
+  "unrealized_pnl",
+  "current_value",
+  "first_entry_at",
+  "last_activity_at",
+] as const;
+
+/**
+ * Insert positions, updating stored ones only where a value changed. Rewriting every row on
+ * every check (3.9M updates in 26 days for 129k rows) bloated the table and its indexes.
+ */
+export async function upsertPositions(db: Db, rows: (typeof traderPositions.$inferInsert)[]) {
+  const cols = POSITION_UPDATE_COLUMNS.map((c) => sql.identifier(c));
+  const stored = sql.join(
+    cols.map((c) => sql`${traderPositions}.${c}`),
+    sql`, `,
+  );
+  const fetched = sql.join(
+    cols.map((c) => sql`excluded.${c}`),
+    sql`, `,
+  );
+  for (const part of chunk(rows, 400)) {
+    await db
+      .insert(traderPositions)
+      .values(part)
+      .onConflictDoUpdate({
+        target: [traderPositions.wallet, traderPositions.tokenId],
+        set: {
+          status: sql`excluded.status`,
+          avgPrice: sql`excluded.avg_price`,
+          size: sql`excluded.size`,
+          sharesBought: sql`excluded.shares_bought`,
+          totalCost: sql`excluded.total_cost`,
+          realizedPnl: sql`excluded.realized_pnl`,
+          unrealizedPnl: sql`excluded.unrealized_pnl`,
+          currentValue: sql`excluded.current_value`,
+          firstEntryAt: sql`excluded.first_entry_at`,
+          lastActivityAt: sql`excluded.last_activity_at`,
+          updatedAt: new Date(),
+        },
+        setWhere: sql`(${stored}) is distinct from (${fetched})`,
+      });
+  }
 }
 
 function positionRow(p: Position): typeof traderPositions.$inferInsert {
@@ -226,27 +278,7 @@ export async function backfillTrader(
   }
   const rows = [...byToken.values()];
 
-  for (const part of chunk(rows, 400)) {
-    await db
-      .insert(traderPositions)
-      .values(part)
-      .onConflictDoUpdate({
-        target: [traderPositions.wallet, traderPositions.tokenId],
-        set: {
-          status: sql`excluded.status`,
-          avgPrice: sql`excluded.avg_price`,
-          size: sql`excluded.size`,
-          sharesBought: sql`excluded.shares_bought`,
-          totalCost: sql`excluded.total_cost`,
-          realizedPnl: sql`excluded.realized_pnl`,
-          unrealizedPnl: sql`excluded.unrealized_pnl`,
-          currentValue: sql`excluded.current_value`,
-          firstEntryAt: sql`excluded.first_entry_at`,
-          lastActivityAt: sql`excluded.last_activity_at`,
-          updatedAt: new Date(),
-        },
-      });
-  }
+  await upsertPositions(db, rows);
 
   // Keep exactly the latest fetch: rows that fell out of the window (or came from an
   // older, differently sorted fetch) would otherwise linger and skew the metrics.
@@ -267,9 +299,32 @@ export async function backfillTrader(
     if (value === null || value === undefined) continue;
     byDay.set(new Date(pt.timestamp * 1000).toISOString().slice(0, 10), value);
   }
-  await db.delete(traderPnlDaily).where(eq(traderPnlDaily.wallet, wallet));
+  // Past days rarely change: update only days whose value moved and drop days no longer
+  // reported. Deleting and re-inserting the whole history (2.2M rewrites in 26 days for
+  // 68k rows) left the table at 6x its data.
   const pnlRows = [...byDay].map(([day, value]) => ({ wallet, day, pnl: value }));
-  for (const part of chunk(pnlRows, 1000)) await db.insert(traderPnlDaily).values(part);
+  for (const part of chunk(pnlRows, 1000)) {
+    await db
+      .insert(traderPnlDaily)
+      .values(part)
+      .onConflictDoUpdate({
+        target: [traderPnlDaily.wallet, traderPnlDaily.day],
+        set: { pnl: sql`excluded.pnl` },
+        setWhere: sql`${traderPnlDaily.pnl} is distinct from excluded.pnl`,
+      });
+  }
+  await db.delete(traderPnlDaily).where(
+    and(
+      eq(traderPnlDaily.wallet, wallet),
+      pnlRows.length
+        ? notInArray(
+            traderPnlDaily.day,
+            pnlRows.map((r) => r.day),
+          )
+        : undefined,
+    ),
+  );
+  forgetInputs([wallet]);
 
   // Last real trade: the last day the cumulative trade count went up.
   const points = [...pnl].sort((a, b) => a.timestamp - b.timestamp);
@@ -354,21 +409,26 @@ export async function resolveMarkets(
       });
   }
 
-  const updated = await db
-    .update(traderPositions)
-    .set({ won: sql`${markets.winnerIndex} = ${traderPositions.outcomeIndex}` })
-    .from(markets)
-    .where(
-      and(
-        eq(markets.conditionId, traderPositions.conditionId),
-        isNotNull(markets.winnerIndex),
-        isNotNull(traderPositions.outcomeIndex),
-        isNull(traderPositions.won),
-      ),
+  // One row per affected wallet, not one per position (that sent ~1.9M ids in 26 days).
+  const marked = resultRows(
+    await db.execute(sql`
+    with u as (
+      update ${traderPositions}
+      set won = ${markets.winnerIndex} = ${traderPositions.outcomeIndex}
+      from ${markets}
+      where ${markets.conditionId} = ${traderPositions.conditionId}
+        and ${markets.winnerIndex} is not null
+        and ${traderPositions.outcomeIndex} is not null
+        and ${traderPositions.won} is null
+      returning ${traderPositions.wallet} as wallet
     )
-    .returning({ id: traderPositions.id });
-  log(`fetched ${fetched} markets, marked ${updated.length} positions won/lost`);
-  return { fetched, resolved: updated.length };
+    select wallet, count(*)::int as n from u group by wallet
+  `),
+  ) as Array<{ wallet: string; n: number }>;
+  const resolved = marked.reduce((a, r) => a + Number(r.n), 0);
+  forgetInputs(marked.map((r) => r.wallet));
+  log(`fetched ${fetched} markets, marked ${resolved} positions won/lost`);
+  return { fetched, resolved };
 }
 
 /** Wallets whose history is never dropped: followed (paused too) or with a copy still open. */
@@ -401,6 +461,7 @@ export async function prunePositions(db: Db, wallets: string[]): Promise<number>
       .where(inArray(traderPositions.wallet, part))
       .returning({ id: traderPositions.id });
     removed += res.length;
+    forgetInputs(part);
     await db.delete(traderPnlDaily).where(inArray(traderPnlDaily.wallet, part));
     await db.update(traders).set({ lastBackfillAt: null }).where(inArray(traders.wallet, part));
   }

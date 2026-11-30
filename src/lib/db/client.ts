@@ -25,7 +25,13 @@ export function createDb(url: string): { db: Db; close: () => Promise<void> } {
     // Safe with both Supabase pooler modes (transaction mode has no prepared statements).
     prepare: false,
     max: 5,
-    idle_timeout: 20,
+    // Longer than the engine's slowest tick (60 s): a 20 s timeout closed the connection
+    // between every 30 s tick, so each tick paid a fresh TLS handshake plus a type lookup
+    // (~90k reconnects in 26 days, measured 2026-11-29). Egress is billed.
+    idle_timeout: 240,
+    // The type lookup (372 rows per connection) only matters for Postgres array columns,
+    // and the schema has none; jsonb, timestamps and numbers parse without it.
+    fetch_types: false,
     connect_timeout: 15,
     ssl: isLocal ? false : "require",
   });

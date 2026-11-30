@@ -44,6 +44,7 @@ import { eBenjaminiHochbergThreshold } from "@/lib/scoring/stats";
 import { getRiskConfig } from "@/lib/settings";
 
 import { recentProfile } from "./activityHistory";
+import { inputsCache } from "./inputsCache";
 import { chunk, mapPool, toDate, toEpoch } from "./util";
 
 export interface ScoreOptions {
@@ -69,7 +70,28 @@ export const DEFAULT_SCORE: ScoreOptions = {
   maxReplayTrades: 20_000,
 };
 
-type PositionRow = typeof traderPositions.$inferSelect;
+/** The stored columns scoring reads (titles, slugs, ids and cost are never needed). */
+const SCORING_COLUMNS = {
+  wallet: traderPositions.wallet,
+  conditionId: traderPositions.conditionId,
+  tokenId: traderPositions.tokenId,
+  eventId: traderPositions.eventId,
+  category: traderPositions.category,
+  status: traderPositions.status,
+  avgPrice: traderPositions.avgPrice,
+  size: traderPositions.size,
+  sharesBought: traderPositions.sharesBought,
+  realizedPnl: traderPositions.realizedPnl,
+  unrealizedPnl: traderPositions.unrealizedPnl,
+  won: traderPositions.won,
+  firstEntryAt: traderPositions.firstEntryAt,
+  lastActivityAt: traderPositions.lastActivityAt,
+  endDate: traderPositions.endDate,
+};
+type PositionRow = Pick<
+  typeof traderPositions.$inferSelect,
+  Exclude<keyof typeof SCORING_COLUMNS, "wallet">
+>;
 
 /**
  * DB row → scoring record. A position is finished once resolved or fully exited. The API's
@@ -122,10 +144,35 @@ export function delayedEntryPrice(
 export async function loadInputs(db: Db, wallets: string[], now: number) {
   const inputs = new Map<string, MetricsInput>();
   const meta = new Map<string, { category: string | null; fullCheckDue: boolean }>();
+  // Inside the daily job, history loaded by an earlier stage is reused (see inputsCache).
+  const cache = inputsCache();
   for (const part of chunk(wallets, 50)) {
+    const missing = cache ? part.filter((w) => !cache.has(w)) : part;
     const [positions, pnl, profiles] = await Promise.all([
-      db.select().from(traderPositions).where(inArray(traderPositions.wallet, part)),
-      db.select().from(traderPnlDaily).where(inArray(traderPnlDaily.wallet, part)),
+      missing.length
+        ? db
+            .select(SCORING_COLUMNS)
+            .from(traderPositions)
+            // Unknown cost (shares from splits/conversions, see backfill): the API's realized
+            // P&L on these doesn't reconcile with the wallet's own activity (live: $33.4k
+            // claimed on an event that paid the wallet $17.6k in all), so they aren't scored.
+            .where(
+              and(
+                inArray(traderPositions.wallet, missing),
+                isNotNull(traderPositions.sharesBought),
+              ),
+            )
+        : [],
+      missing.length
+        ? db
+            .select({
+              wallet: traderPnlDaily.wallet,
+              day: traderPnlDaily.day,
+              pnl: traderPnlDaily.pnl,
+            })
+            .from(traderPnlDaily)
+            .where(inArray(traderPnlDaily.wallet, missing))
+        : [],
       db.select().from(traders).where(inArray(traders.wallet, part)),
     ]);
     for (const p of profiles) {
@@ -163,9 +210,6 @@ export async function loadInputs(db: Db, wallets: string[], now: number) {
       }
     }
     for (const r of positions) {
-      // Unknown cost (shares from splits/conversions, see backfill): the API's realized P&L on
-      // these doesn't reconcile with the wallet's own activity (live: $33.4k claimed on an
-      // event that paid the wallet $17.6k in all), so they aren't scored at all.
       if (r.sharesBought === null) continue;
       inputs.get(r.wallet)?.positions.push({
         ...toPositionRecord(r),
@@ -177,6 +221,23 @@ export async function loadInputs(db: Db, wallets: string[], now: number) {
       inputs
         .get(r.wallet)
         ?.pnlSeries.push({ ts: Date.parse(`${r.day}T00:00:00Z`) / 1000, pnl: r.pnl });
+    }
+    if (cache) {
+      const loaded = new Set(missing);
+      for (const [w, input] of inputs) {
+        if (!part.includes(w)) continue;
+        const hit = cache.get(w);
+        if (hit) {
+          // Fresh copies: a caller may sort or extend the lists it gets.
+          input.positions = hit.positions.map((p) => ({ ...p }));
+          input.pnlSeries = hit.pnlSeries.map((p) => ({ ...p }));
+        } else if (loaded.has(w)) {
+          cache.set(w, {
+            positions: input.positions.map((p) => ({ ...p })),
+            pnlSeries: input.pnlSeries.map((p) => ({ ...p })),
+          });
+        }
+      }
     }
   }
   return { inputs, meta };

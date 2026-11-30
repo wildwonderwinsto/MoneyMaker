@@ -18,6 +18,7 @@ import {
 } from "./backfill";
 import { backtestJob, recordedWallets, recordMonthlySelections } from "./backtest";
 import { DEFAULT_DISCOVER, discoverCandidates, type DiscoverOptions } from "./discover";
+import { withInputsCache } from "./inputsCache";
 import { lightCheck } from "./lightCheck";
 import { DEFAULT_ROTATION, pickDailyWallets } from "./rotation";
 import { DEFAULT_SCORE, scoreAll } from "./score";
@@ -60,7 +61,15 @@ export interface DailyOptions {
   prune: boolean;
 }
 
-export async function dailyJob(
+/**
+ * The daily pipeline. Scoring and the backtest share one download of each trader's history
+ * (see inputsCache): loading it twice was most of the database's billed egress.
+ */
+export function dailyJob(db: Db, cfg: ScoringConfig, opts: DailyOptions, log: (m: string) => void) {
+  return withInputsCache(() => runDailyJob(db, cfg, opts, log));
+}
+
+async function runDailyJob(
   db: Db,
   cfg: ScoringConfig,
   opts: DailyOptions,
