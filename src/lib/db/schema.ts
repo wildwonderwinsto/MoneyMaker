@@ -99,7 +99,8 @@ export const leaderboardSnapshots = pgTable(
     pnl: money(),
     volume: doublePrecision(),
   },
-  (t) => [index().on(t.capturedAt), index().on(t.wallet)],
+  // No wallet index: nothing filters snapshots by wallet (0 scans in a month, 2026-11-29).
+  (t) => [index().on(t.capturedAt)],
 ).enableRLS();
 
 // ---------------------------------------------------------------------------
@@ -133,7 +134,8 @@ export const markets = pgTable(
     takerFeeRate: doublePrecision(),
     updatedAt: createdAt(),
   },
-  (t) => [index().on(t.closed), index().on(t.eventId)],
+  // No event_id index: nothing filters markets by event (0 scans in a month, 2026-11-29).
+  (t) => [index().on(t.closed)],
 ).enableRLS();
 
 // ---------------------------------------------------------------------------
