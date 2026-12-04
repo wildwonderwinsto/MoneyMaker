@@ -47,6 +47,8 @@ export const ScoringConfigSchema = z
     /** ROI shrinkage strength: roiShrunk = roi * n / (n + k). */
     roiShrinkK: z.number().min(0).max(1000).default(30),
     minRoiShrunk: z.number().default(0.03),
+    /** Hard: share of settled bets (inside the entry-price band) that won, over the window. */
+    minWinRate: z.number().min(0).max(1).default(0.5),
     /** Wins beyond what entry prices predicted (z-score over the window). */
     minZSkill: z.number().min(-3).max(10).default(1),
     /** Entry prices outside this band are near-certain and excluded from the edge test. */

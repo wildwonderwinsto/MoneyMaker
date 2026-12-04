@@ -141,6 +141,15 @@ export function buildChecks(m: TraderMetrics, cfg: ScoringConfig): ScoreCheck[] 
       ok: atLeast(m.roiShrunk, cfg.minRoiShrunk),
     }),
     check({
+      code: "win_rate",
+      stage: 2,
+      hard: true,
+      label: `Wins at least ${pct(cfg.minWinRate)} of settled bets (last ${cfg.windowDays} days)`,
+      value: m.winRate,
+      threshold: cfg.minWinRate,
+      ok: atLeast(m.winRate, cfg.minWinRate),
+    }),
+    check({
       code: "edge",
       stage: 2,
       hard: false,

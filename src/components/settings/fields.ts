@@ -666,6 +666,16 @@ export const SCORING_GROUPS: Group[] = [
       },
       {
         kind: "number",
+        name: "minWinRate",
+        label: "Win rate",
+        help: "Hard check: share of settled bets that won over the window (entry prices inside the edge-test band). Below this disqualifies.",
+        unit: "pct",
+        min: 0,
+        max: 100,
+        step: 1,
+      },
+      {
+        kind: "number",
         name: "roiShrinkK",
         label: "Small-sample scaling",
         help: "Return × bets ÷ (bets + this). Higher = more skeptical of few bets.",

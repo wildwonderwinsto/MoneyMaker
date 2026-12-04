@@ -47,6 +47,7 @@ export const metadata: Metadata = { title: "Trader" };
 
 const PCT_CHECKS = new Set([
   "roi",
+  "win_rate",
   "top_market",
   "top3_markets",
   "weekly",

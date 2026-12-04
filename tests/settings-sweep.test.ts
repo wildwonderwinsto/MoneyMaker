@@ -382,6 +382,7 @@ const checkCases: CheckCase[] = [
   // Stage 2: the bets
   ["minResolved", "sample", true, true],
   ["minRoiShrunk", "roi", true],
+  ["minWinRate", "win_rate", true],
   ["minZSkill", "edge", true],
   ["maxTopMarketShare", "top_market", false],
   ["maxTop3Share", "top3_markets", false],
