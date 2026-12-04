@@ -6,7 +6,7 @@
  * status OPEN/REDEEMABLE (current_price 0) rather than CLOSED, so BOTH lists are
  * fetched — using CLOSED alone would hide most losses.
  */
-import { and, eq, gte, inArray, isNull, lt, notInArray, or, sql } from "drizzle-orm";
+import { and, eq, isNull, lt, notInArray, or, sql } from "drizzle-orm";
 
 import type { Db } from "@/lib/db/client";
 import {
@@ -20,7 +20,14 @@ import {
   traderTrades,
 } from "@/lib/db/schema";
 import { resultRows } from "@/lib/lease";
-import { collect, getPositions, getUserPnl, paginate, type Position } from "@/lib/polymarket/data";
+import {
+  collect,
+  getPositions,
+  getUserPnl,
+  paginate,
+  type PnlPoint,
+  type Position,
+} from "@/lib/polymarket/data";
 import {
   gammaTime,
   getMarketsByConditionIds,
@@ -28,7 +35,6 @@ import {
   winnerIndex,
 } from "@/lib/polymarket/gamma";
 
-import { forgetInputs } from "./inputsCache";
 import { chunk, toDate, toEpoch } from "./util";
 
 export interface BackfillOptions {
@@ -55,57 +61,6 @@ export function typicalStake(
   const sorted = pool.map((p) => p.cost).sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-}
-
-/**
- * Cheap re-check (owner decision 2026-11-09): only the positions opened since `from` (the
- * holdout start). Lists come newest-first by last event, so fetching stops at the first
- * position last active before `from`. Stored like a full backfill; pruned after scoring.
- * With `keepOlder` (a wallet prunePositions would keep) the positions opened before `from`
- * stay stored: only the post-pick ones are replaced.
- */
-export async function backfillPostPick(
-  db: Db,
-  wallet: string,
-  from: number,
-  keepOlder = false,
-): Promise<number> {
-  const since = async (status: "OPEN" | "CLOSED") => {
-    const out: Position[] = [];
-    for await (const p of paginate(
-      (cursor) => getPositions({ user: wallet, status, cursor, sortBy: "TIMESTAMP" }),
-      { maxItems: DEFAULT_BACKFILL.maxPositionsPerStatus },
-    )) {
-      if ((p.last_event_at ?? Infinity) < from) break;
-      out.push(p);
-    }
-    return out;
-  };
-  const [closed, open] = await Promise.all([since("CLOSED"), since("OPEN")]);
-  const byToken = new Map<string, typeof traderPositions.$inferInsert>();
-  for (const p of [...closed, ...open]) {
-    const row = positionRow(p);
-    if (row.firstEntryAt && row.firstEntryAt.getTime() >= from * 1000) byToken.set(p.token_id, row);
-  }
-  const rows = [...byToken.values()];
-  // Post-pick rows are replaced: fetched ones updated in place (a start time that moved is
-  // updated too), and stored post-pick rows missing from the fetch removed. With keepOlder
-  // the pre-pick history stays; otherwise only the fetched rows remain. Updating in place
-  // (instead of delete + insert) leaves unchanged rows untouched and keeps `won`, so the
-  // table doesn't churn (it had bloated to 3x its data, measured 2026-11-29).
-  await upsertPositions(db, rows);
-  const keep = rows.map((r) => r.tokenId);
-  await db
-    .delete(traderPositions)
-    .where(
-      and(
-        eq(traderPositions.wallet, wallet),
-        keepOlder ? gte(traderPositions.firstEntryAt, new Date(from * 1000)) : undefined,
-        keep.length ? notInArray(traderPositions.tokenId, keep) : undefined,
-      ),
-    );
-  forgetInputs([wallet]);
-  return rows.length;
 }
 
 /** Columns refreshed when a stored position is fetched again (the rest never change). */
@@ -190,7 +145,7 @@ function positionRow(p: Position): typeof traderPositions.$inferInsert {
 
 /**
  * A trader's latest positions straight from Polymarket's lists (newest first), shaped like
- * stored rows, for a trader page with nothing stored (Candidates are pruned). Like the
+ * stored rows, for a trader page with nothing stored yet. Like the
  * stored list, positions of unknown cost (shares from splits) are left out. Pure (tested).
  */
 export function recentPositions(open: Position[], closed: Position[], limit: number) {
@@ -234,6 +189,8 @@ export async function backfillTrader(
   db: Db,
   wallet: string,
   opts: BackfillOptions,
+  /** The daily P&L series when the caller already fetched it (screening's Stage 1). */
+  prefetchedPnl?: PnlPoint[],
 ): Promise<{ positions: number; pnlPoints: number }> {
   // IMPORTANT: the API's default order is largest realized PnL first, so capping that list
   // would keep only a trader's best bets. Newest-first makes the cap outcome-neutral.
@@ -246,7 +203,7 @@ export async function backfillTrader(
   const [closed, open, pnl] = await Promise.all([
     fetchAll("CLOSED"),
     fetchAll("OPEN"),
-    getUserPnl({ user: wallet, interval: "all", fidelity: "1d" }),
+    prefetchedPnl ?? getUserPnl({ user: wallet, interval: "all", fidelity: "1d" }),
   ]);
 
   // Closed positions and past PnL never disappear: an empty answer for a wallet we hold
@@ -324,7 +281,6 @@ export async function backfillTrader(
         : undefined,
     ),
   );
-  forgetInputs([wallet]);
 
   // Last real trade: the last day the cumulative trade count went up.
   const points = [...pnl].sort((a, b) => a.timestamp - b.timestamp);
@@ -426,7 +382,6 @@ export async function resolveMarkets(
   `),
   ) as Array<{ wallet: string; n: number }>;
   const resolved = marked.reduce((a, r) => a + Number(r.n), 0);
-  forgetInputs(marked.map((r) => r.wallet));
   log(`fetched ${fetched} markets, marked ${resolved} positions won/lost`);
   return { fetched, resolved };
 }
@@ -444,55 +399,26 @@ export async function keptWallets(db: Db): Promise<Set<string>> {
 }
 
 /**
- * Remove bulky history for wallets that were rejected. Their score row stays (so the UI
- * can explain why), and `lastBackfillAt` is cleared so later scoring runs skip them
- * instead of re-scoring an empty history. Followed traders (paused too) and traders whose
- * copy we still hold are never pruned: their page and sizing need that history.
- */
-export async function prunePositions(db: Db, wallets: string[]): Promise<number> {
-  const keep = await keptWallets(db);
-  let removed = 0;
-  for (const part of chunk(
-    wallets.filter((w) => !keep.has(w)),
-    500,
-  )) {
-    const res = await db
-      .delete(traderPositions)
-      .where(inArray(traderPositions.wallet, part))
-      .returning({ id: traderPositions.id });
-    removed += res.length;
-    forgetInputs(part);
-    await db.delete(traderPnlDaily).where(inArray(traderPnlDaily.wallet, part));
-    await db.update(traders).set({ lastBackfillAt: null }).where(inArray(traders.wallet, part));
-  }
-  return removed;
-}
-
-/**
  * Keep the database inside the Supabase free tier (500 MB): drop markets nothing refers
- * to any more and raw trades older than `tradeRetentionDays`.
+ * to any more, raw trades older than `tradeRetentionDays`, old leaderboard snapshots, and
+ * cooldown rows of failed wallets whose cooldown is over (a later discovery screens them
+ * again from scratch, so the row is no longer needed).
  */
 export async function cleanupStorage(
   db: Db,
+  failCooldownDays: number,
   tradeRetentionDays = 120,
   // Only the baseline reads snapshots (last 6 h); owner approved 30 days (2026-11-08).
   snapshotRetentionDays = 30,
-  // Owner, 2026-11-09: Rejected wallets' scores (~2.8 KB each, ~170 new a day). Only the last
-  // 30 days feed the pooled skill test; the cool-down uses traders.last_checked_at; rotation
-  // and the backtest read other tiers. Followed (even paused) and hidden wallets keep theirs
-  // (their pages and the Hidden list join scores).
-  rejectedScoreRetentionDays = 30,
-  // Batch 6: a wallet re-picked after its cool-down starts a fresh holdout, and evidence
-  // from an older holdout is never reused (withRunningEvidence), so a rejected wallet's
-  // running evidence is dropped once its cool-down (rotation cooldownDays, 30) is over.
-  rejectedEvidenceAfterDays = 30,
-): Promise<{
-  markets: number;
-  trades: number;
-  snapshots: number;
-  scores: number;
-  evidence: number;
-}> {
+): Promise<{ markets: number; trades: number; snapshots: number; cooled: number }> {
+  const cooledRows = await db.execute(sql`
+    delete from traders t
+    where t.surfaced_at is null
+      and t.last_checked_at < ${new Date(Date.now() - failCooldownDays * 86_400_000).toISOString()}::timestamptz
+      and not exists (select 1 from follows f where f.wallet = t.wallet)
+      and not exists (select 1 from trader_scores s where s.wallet = t.wallet)
+      and not exists (select 1 from trader_positions p where p.wallet = t.wallet)
+  `);
   const orphanMarkets = await db.execute(sql`
     delete from markets m
     where not exists (select 1 from trader_positions p where p.condition_id = m.condition_id)
@@ -514,37 +440,16 @@ export async function cleanupStorage(
       ),
     )
     .returning({ id: leaderboardSnapshots.id });
-  const oldScores = await db.execute(sql`
-    delete from trader_scores s
-    where s.tier = 'rejected'
-      and s.computed_at < ${new Date(Date.now() - rejectedScoreRetentionDays * 86_400_000).toISOString()}::timestamptz
-      and not exists (select 1 from follows f where f.wallet = s.wallet)
-      and not exists (select 1 from hidden_traders h where h.wallet = s.wallet)
-  `);
-  // No score row left means it was a rejected one (only those are deleted, above).
-  const oldEvidence = await db.execute(sql`
-    delete from skill_evidence e
-    where not exists (
-        select 1 from trader_scores s where s.wallet = e.wallet and s.tier <> 'rejected'
-      )
-      and coalesce(
-        (select t.last_checked_at from traders t where t.wallet = e.wallet),
-        e.updated_at
-      ) < ${new Date(Date.now() - rejectedEvidenceAfterDays * 86_400_000).toISOString()}::timestamptz
-      and not exists (select 1 from follows f where f.wallet = e.wallet)
-      and not exists (select 1 from hidden_traders h where h.wallet = e.wallet)
-  `);
   return {
     markets: affectedRows(orphanMarkets),
     trades: oldTrades.length,
     snapshots: oldSnapshots.length,
-    scores: affectedRows(oldScores),
-    evidence: affectedRows(oldEvidence),
+    cooled: affectedRows(cooledRows),
   };
 }
 
 /** Row count from a raw `execute` result (postgres-js and PGlite report it differently). */
-function affectedRows(result: unknown): number {
+export function affectedRows(result: unknown): number {
   const r = result as { count?: number; affectedRows?: number };
   return r.count ?? r.affectedRows ?? 0;
 }

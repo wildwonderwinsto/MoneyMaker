@@ -52,37 +52,21 @@ export const traders = pgTable("traders", {
   leaderboardCategory: text(),
   firstSeenAt: createdAt(),
   lastBackfillAt: tsz(),
-  /** First full check (scoring). Skill is tested only on bets opened after it (holdout). */
-  firstCheckedAt: tsz(),
-  /**
-   * Start of the current holdout when the wallet was re-selected by discovery after a
-   * cool-down (audit R3): the bets that got it picked again can't be its test. Null = the
-   * holdout starts at `firstCheckedAt`.
-   */
-  holdoutFrom: tsz(),
-  /**
-   * First full check that found the trader Verified/Elite/Proven in the current holdout:
-   * the Proven tier's copy record counts only bets placed since then. Kept through dips to
-   * the Watchlist (the record stays honest), cleared when a re-pick restarts the holdout.
-   */
-  verifiedAt: tsz(),
-  /**
-   * Last FULL check (whole history, every check). Candidates in between get cheap re-checks
-   * (skill evidence only); a full one is due every 4 weeks and before any promotion.
-   */
-  lastFullCheckAt: tsz(),
-  /** A cheap re-check found enough skill evidence: a full check decides the promotion. */
-  fullCheckDue: boolean().notNull().default(false),
-  /** Last full check: drives the rotation's re-check cadence and 30-day cool-down. */
+  /** Last screening: drives the re-check cadence and the failed-wallet cooldown. */
   lastCheckedAt: tsz(),
   /** Distinct markets traded (user-stats `trades`), refreshed by every discovery run. */
   marketsTraded: integer(),
-  /** `marketsTraded` at the last full check: +N since then ends a cool-down early. */
+  /** `marketsTraded` at the last screening: +N since then ends a cooldown early. */
   marketsAtCheck: integer(),
   /** Day of the last real trade (trade count went up); claims and settlements don't count. */
   lastTradeAt: tsz(),
   /** Median dollars they put into one market (recent positions); sizes copies by conviction. */
   typicalStakeUsd: money(),
+  /**
+   * First time the trader qualified and appeared in Discover: starts the Discover clock
+   * (`discoverDays`). Null = never shown, or a wallet in cooldown after failing screening.
+   */
+  surfacedAt: tsz(),
   updatedAt: createdAt(),
 }).enableRLS();
 
@@ -210,39 +194,6 @@ export const traderPnlDaily = pgTable(
   (t) => [primaryKey({ columns: [t.wallet, t.day] })],
 ).enableRLS();
 
-/**
- * Running skill evidence per wallet (owner decision 2026-11-09): log factors of the events
- * counted so far since `holdoutFrom`, and their key hashes. Reset when the holdout restarts.
- */
-export const evidenceStates = pgTable("skill_evidence", {
-  wallet: text().primaryKey(),
-  holdoutFrom: tsz().notNull(),
-  state: jsonb()
-    .$type<{
-      logSkill: number[];
-      logNoEdge: number;
-      events: number;
-      bets: number;
-      eventKeys: number[];
-    }>()
-    .notNull(),
-  updatedAt: createdAt(),
-}).enableRLS();
-
-/**
- * Best first. proven = Verified/Elite whose copies since being verified made money;
- * candidate = passes every check but hasn't made enough bets since first picked (holdout).
- */
-export const TIER_ORDER = [
-  "proven",
-  "elite",
-  "verified",
-  "candidate",
-  "watchlist",
-  "rejected",
-] as const;
-export type ScoreTier = (typeof TIER_ORDER)[number];
-
 export interface ScoreCheck {
   code: string;
   label: string;
@@ -251,6 +202,10 @@ export interface ScoreCheck {
   threshold: number | null;
   /** Shown instead of `value` when the value isn't in the check's usual unit. */
   display?: string;
+  /** Screening stage: 1 pace/consistency, 2 positions, 3 copy replay. */
+  stage?: 1 | 2 | 3;
+  /** A hard check disqualifies on its own; soft ones are allowed `maxSoftMisses` misses. */
+  hard?: boolean;
 }
 
 /** Latest score per trader (overwritten each scoring run). */
@@ -259,30 +214,17 @@ export const traderScores = pgTable(
   {
     wallet: text().primaryKey(),
     computedAt: createdAt(),
-    tier: text().$type<ScoreTier>().notNull(),
+    /** Every hard check passes and at most `maxSoftMisses` soft ones miss. */
+    qualified: boolean().notNull().default(false),
+    /** 0–100, for ranking only. */
     score: doublePrecision().notNull(),
-    passed: boolean().notNull(),
-    nResolved: integer().notNull(),
-    nEvents: integer().notNull(),
-    winRate: doublePrecision(),
-    expectedWinRate: doublePrecision(),
-    zSkill: doublePrecision(),
-    roi: doublePrecision(),
-    roiShrunk: doublePrecision(),
-    totalPnl: money(),
-    topMarketShare: doublePrecision(),
-    top3Share: doublePrecision(),
-    profitableMonthsPct: doublePrecision(),
-    maxDrawdown: doublePrecision(),
-    sharpe: doublePrecision(),
-    copyAdjRoi: doublePrecision(),
-    oosRoi: doublePrecision(),
     lastTradeAt: tsz(),
     primaryCategory: text(),
     checks: jsonb().$type<ScoreCheck[]>().notNull().default([]),
+    /** TraderMetrics (scoring/metrics.ts) plus `copyDelaySeconds`. */
     metrics: jsonb().$type<Record<string, unknown>>().notNull().default({}),
   },
-  (t) => [index().on(t.tier, t.score)],
+  (t) => [index().on(t.qualified, t.score)],
 ).enableRLS();
 
 // ---------------------------------------------------------------------------
@@ -296,6 +238,8 @@ export const follows = pgTable("follows", {
   weight: doublePrecision().notNull().default(1),
   note: text(),
   createdAt: createdAt(),
+  /** When copying was paused; after `unfollowedDays` the trader is purged and blocked. */
+  unfollowedAt: tsz(),
 }).enableRLS();
 
 /** Last processed leader activity, so ticks are idempotent. */
@@ -306,11 +250,18 @@ export const cursors = pgTable("cursors", {
   updatedAt: createdAt(),
 }).enableRLS();
 
-/** Traders the admin said "no" to: hidden from the Top traders list until restored. */
-export const hiddenTraders = pgTable("hidden_traders", {
+export type BlockReason = "dismissed" | "expired" | "unfollowed";
+
+/**
+ * Wallets never to be screened, shown or stored again (owner, 2026-12-03): said "no" to,
+ * left in Discover past `discoverDays`, or unfollowed for `unfollowedDays`. Their research
+ * data is deleted when they are blocked. Only pasting the wallet into "Follow any wallet"
+ * unblocks one.
+ */
+export const blockedWallets = pgTable("blocked_wallets", {
   wallet: text().primaryKey(),
-  note: text(),
-  createdAt: createdAt(),
+  reason: text().$type<BlockReason>().notNull(),
+  blockedAt: createdAt(),
 }).enableRLS();
 
 export type SignalDecision = "copied" | "skipped" | "closed";
@@ -485,52 +436,8 @@ export const equitySnapshots = pgTable(
 ).enableRLS();
 
 // ---------------------------------------------------------------------------
-// Backtests, settings, observability
+// Settings, observability
 // ---------------------------------------------------------------------------
-
-export interface EquityPoint {
-  t: string;
-  equity: number;
-}
-
-export const backtestRuns = pgTable("backtest_runs", {
-  id: serial().primaryKey(),
-  createdAt: createdAt(),
-  params: jsonb().$type<Record<string, unknown>>().notNull(),
-  summary: jsonb().$type<Record<string, unknown>>().notNull(),
-  strategyCurve: jsonb().$type<EquityPoint[]>().notNull(),
-  baselineCurve: jsonb().$type<EquityPoint[]>().notNull(),
-}).enableRLS();
-
-/**
- * Who each method would copy, recorded once per month by the first daily run of it:
- * "strategy" = the top Proven/Elite/Verified traders, "baseline" = the month leaderboard's top
- * earners. Re-deriving old picks from today's pool only finds traders who survived; these
- * records are point-in-time, so the backtest uses them for every recorded month.
- */
-export const monthlySelections = pgTable(
-  "monthly_selections",
-  {
-    /** YYYY-MM. */
-    month: text().notNull(),
-    method: text().$type<"strategy" | "baseline">().notNull(),
-    wallet: text().notNull(),
-    rank: integer().notNull(),
-    /** Only bets opened after this count (no look-ahead for mid-month records). */
-    recordedAt: createdAt(),
-    /**
-     * Rebuilt from the wallet's own activity once the month is over (#9). Null = not rebuilt
-     * yet. `coverageStart` later than the month's start = the row cap cut the window, so the
-     * pick-month is `partial` and left out of the month's return.
-     */
-    coverageStart: tsz(),
-    partial: boolean(),
-    bets: integer(),
-    staked: doublePrecision(),
-    pnl: doublePrecision(),
-  },
-  (t) => [primaryKey({ columns: [t.month, t.method, t.wallet] })],
-).enableRLS();
 
 /** Key/value settings (scoring thresholds, risk limits). Validated with Zod on read. */
 export const appSettings = pgTable("app_settings", {

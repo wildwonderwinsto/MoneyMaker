@@ -1,21 +1,19 @@
 /**
- * The daily pipeline's own decisions (src/lib/jobs/daily.ts): when a run counts as a
- * success, and what a failed or partial run must not do. Each stage is stubbed; the stages
- * themselves are tested in jobs/discover/scoring tests.
+ * The daily pipeline's own decisions (src/lib/jobs/daily.ts): the order of the steps, when
+ * a run counts as a success, and what a failed or partial run must not do. Discovery,
+ * screening and cleanup are stubbed; they are tested in discover/rotation/jobs tests.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import type { Db } from "@/lib/db/client";
-import { jobRuns } from "@/lib/db/schema";
+import { blockedWallets, follows, jobRuns, traders } from "@/lib/db/schema";
 import { fetchJson } from "@/lib/http";
 import * as backfill from "@/lib/jobs/backfill";
-import * as backtest from "@/lib/jobs/backtest";
 import { dailyJob } from "@/lib/jobs/daily";
 import * as discover from "@/lib/jobs/discover";
 import * as score from "@/lib/jobs/score";
 import { runJob, succeededRecently } from "@/lib/jobs/util";
-import { DEFAULT_BACKTEST } from "@/lib/scoring/backtest";
 import { DEFAULT_SCORING_CONFIG as cfg } from "@/lib/scoring/config";
 
 import { createTestDb } from "./helpers/db";
@@ -26,19 +24,11 @@ vi.mock("@/lib/jobs/discover", async (importOriginal) => ({
 }));
 vi.mock("@/lib/jobs/backfill", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/jobs/backfill")>()),
-  backfillTrader: vi.fn(),
-  resolveMarkets: vi.fn(),
-  prunePositions: vi.fn(),
   cleanupStorage: vi.fn(),
 }));
 vi.mock("@/lib/jobs/score", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/jobs/score")>()),
-  scoreAll: vi.fn(),
-}));
-vi.mock("@/lib/jobs/backtest", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/jobs/backtest")>()),
-  recordMonthlySelections: vi.fn(),
-  backtestJob: vi.fn(),
+  screenWallets: vi.fn(),
 }));
 
 let db: Db;
@@ -49,115 +39,130 @@ beforeAll(async () => {
 afterAll(async () => close());
 
 const WALLETS = Array.from({ length: 6 }, (_, i) => `0x${String(i).padStart(40, "0")}`);
-const opts = {
-  discover: discover.DEFAULT_DISCOVER,
-  backtest: DEFAULT_BACKTEST,
-  prune: true,
-};
+const opts = { discover: discover.DEFAULT_DISCOVER };
+const DAY = 86_400_000;
+
+const funnel = (): score.FunnelReport => ({
+  screened: 6,
+  stage1: { entered: 6, passed: 2, fails: {} },
+  stage2: { entered: 2, passed: 1, fails: {} },
+  stage3: { entered: 1, passed: 1, fails: {} },
+  qualified: 1,
+  pending: 0,
+  errors: 0,
+  rechecked: 0,
+});
+const screened = (errors = 0, attempted = 6) => ({
+  funnel: funnel(),
+  qualified: [],
+  failed: [],
+  errors,
+  attempted,
+});
 
 beforeEach(async () => {
   vi.clearAllMocks();
   await db.delete(jobRuns);
+  await db.delete(follows);
+  await db.delete(traders);
+  await db.delete(blockedWallets);
   vi.mocked(discover.discoverCandidates).mockResolvedValue({
-    wallets: WALLETS,
     ranked: WALLETS,
+    profiles: new Map(),
     boards: 1,
     seen: WALLETS.length,
+    skipped: 0,
     kept: WALLETS.length,
     fromHolders: 0,
   });
-  vi.mocked(backfill.backfillTrader).mockResolvedValue({ positions: 1, pnlPoints: 1 });
-  vi.mocked(backfill.resolveMarkets).mockResolvedValue({ fetched: 0, resolved: 0 });
-  vi.mocked(backfill.prunePositions).mockResolvedValue(0);
+  vi.mocked(score.screenWallets).mockResolvedValue(screened());
   vi.mocked(backfill.cleanupStorage).mockResolvedValue({
     markets: 0,
     trades: 0,
     snapshots: 0,
-    scores: 0,
-    evidence: 0,
+    cooled: 0,
   });
-  vi.mocked(score.scoreAll).mockResolvedValue({
-    scored: 6,
-    shortlisted: 0,
-    verified: 0,
-    rejected: [],
-    candidates: [],
-  });
-  vi.mocked(backtest.recordMonthlySelections).mockResolvedValue({
-    month: "2026-11",
-    strategy: 0,
-    baseline: 0,
-  });
-  vi.mocked(backtest.backtestJob).mockResolvedValue(
-    {} as Awaited<ReturnType<typeof backtest.backtestJob>>,
-  );
 });
+
+const lastRun = async () => (await db.select().from(jobRuns)).at(-1)!;
 
 describe("daily job health", () => {
   it("a normal run succeeds and counts as today's run", async () => {
     await runJob(db, "daily", (log) => dailyJob(db, cfg, opts, log));
     expect(await succeededRecently(db, "daily")).toBe(true);
+    expect(backfill.cleanupStorage).toHaveBeenCalledWith(db, cfg.failCooldownDays);
   });
 
-  it("fails, and scores/records/prunes nothing, when every backfill failed", async () => {
-    // Regression (J4): 150 of 150 backfills failed, yet the run re-scored stale history,
-    // recorded the month's picks, pruned, and was marked ok, so the backups skipped.
-    vi.mocked(backfill.backfillTrader).mockRejectedValue(new Error("HTTP 503"));
-    await expect(runJob(db, "daily", (log) => dailyJob(db, cfg, opts, log))).rejects.toThrow(
-      /6 of 6 backfills failed/,
-    );
-    expect(score.scoreAll).not.toHaveBeenCalled();
-    expect(backtest.recordMonthlySelections).not.toHaveBeenCalled();
-    expect(backfill.prunePositions).not.toHaveBeenCalled();
-    expect(await succeededRecently(db, "daily")).toBe(false);
-  });
-
-  it("scores only today's rotation picks, and prunes Candidates along with rejected traders", async () => {
-    // Designs #3/#8: candidates keep no position history between checks (storage).
-    vi.mocked(score.scoreAll).mockResolvedValue({
-      scored: 6,
-      shortlisted: 0,
-      verified: 0,
-      rejected: [WALLETS[0]],
-      candidates: [WALLETS[1]],
-    });
+  it("screens today's discoveries plus everyone followed or in Discover", async () => {
+    await db
+      .insert(traders)
+      .values([
+        { wallet: "0xshown", surfacedAt: new Date() },
+        { wallet: "0xfol" },
+        { wallet: WALLETS[0] },
+      ]);
+    await db.insert(follows).values([{ wallet: "0xfol" }, { wallet: WALLETS[0] }]);
     const stats = await runJob(db, "daily", (log) => dailyJob(db, cfg, opts, log));
-    expect(vi.mocked(score.scoreAll).mock.calls[0][4]).toEqual(WALLETS);
-    expect(backfill.prunePositions).toHaveBeenCalledWith(db, [WALLETS[0], WALLETS[1]]);
-    expect(stats.rotation).toMatchObject({ fresh: 6, recheck: 0 });
+    const input = vi.mocked(score.screenWallets).mock.calls[0][4];
+    expect(input.keep.sort()).toEqual([WALLETS[0], "0xfol", "0xshown"].sort());
+    // Someone already followed isn't "new" even when discovery finds them again.
+    expect(input.fresh).toEqual(WALLETS.slice(1));
+    expect(stats.rotation).toEqual({ followed: 2, discover: 1, fresh: 5 });
   });
 
-  const failFirst = (n: number) =>
-    vi.mocked(backfill.backfillTrader).mockImplementation(async (_db, wallet) => {
-      if (WALLETS.indexOf(wallet) < n) throw new Error("HTTP 503");
-      return { positions: 1, pnlPoints: 1 };
+  it("purges before discovery, so removed traders aren't screened again the same day", async () => {
+    const order: string[] = [];
+    vi.mocked(discover.discoverCandidates).mockImplementation(async () => {
+      order.push(`discover:${(await db.select().from(blockedWallets)).length}`);
+      return {
+        ranked: ["0xold"],
+        profiles: new Map(),
+        boards: 1,
+        seen: 1,
+        skipped: 0,
+        kept: 1,
+        fromHolders: 0,
+      };
     });
-  const lastRun = async () => (await db.select().from(jobRuns)).at(-1)!;
+    await db
+      .insert(traders)
+      .values({ wallet: "0xold", surfacedAt: new Date(Date.now() - 8 * DAY) });
+    const on = { ...cfg, purgeMode: "on" as const };
+    const stats = await runJob(db, "daily", (log) => dailyJob(db, on, opts, log));
+    expect(order).toEqual(["discover:1"]);
+    expect(stats.purge).toMatchObject({ mode: "on", expired: 1, purged: 1 });
+    // Discovery offered it again (as a test double, it ignores blocks); rotation still drops it.
+    expect(vi.mocked(score.screenWallets).mock.calls[0][4].fresh).toEqual([]);
+  });
 
-  it("fails when more than half the backfills failed, and still records the counts", async () => {
-    // Owner decision (2026-11-08): over 50% failed = no picks, backups retry.
-    failFirst(4);
+  it("fails, and cleans up nothing, when more than half the fetches failed", async () => {
+    // Owner decision (2026-11-08): over 50% failed = an outage, backups retry.
+    vi.mocked(score.screenWallets).mockResolvedValue(screened(4, 6));
     await expect(runJob(db, "daily", (log) => dailyJob(db, cfg, opts, log))).rejects.toThrow(
-      /4 of 6 backfills failed/,
+      /4 of 6 fetches failed/,
     );
-    expect(score.scoreAll).not.toHaveBeenCalled();
-    expect(backtest.recordMonthlySelections).not.toHaveBeenCalled();
-    expect(backfill.prunePositions).not.toHaveBeenCalled();
+    expect(backfill.cleanupStorage).not.toHaveBeenCalled();
     const run = await lastRun();
     expect(run.status).toBe("error");
-    expect(run.stats).toMatchObject({ backfill: { traders: 6, failed: 4 } });
+    expect(run.stats).toMatchObject({ funnel: { screened: 6 } });
     expect(await succeededRecently(db, "daily")).toBe(false);
+  });
+
+  it("exactly half failing is still a run", async () => {
+    vi.mocked(score.screenWallets).mockResolvedValue(screened(3, 6));
+    await runJob(db, "daily", (log) => dailyJob(db, cfg, opts, log));
+    expect(await succeededRecently(db, "daily")).toBe(true);
   });
 
   it("records each step's time and API calls in the run's stats (0957678)", async () => {
     // The slow-run investigation relies on these: which step was slow, and whether it was
-    // 429s/retries or plain latency. Each mocked backfill makes one real (stubbed) request.
+    // 429s/retries or plain latency. The stubbed screening makes one real (stubbed) request.
     const fetchSpy = vi
       .spyOn(globalThis, "fetch")
       .mockImplementation(async () => Response.json({ ok: true }));
-    vi.mocked(backfill.backfillTrader).mockImplementation(async () => {
+    vi.mocked(score.screenWallets).mockImplementation(async () => {
       await fetchJson("https://x.test/a", { schema: z.object({ ok: z.boolean() }) });
-      return { positions: 1, pnlPoints: 1 };
+      return screened();
     });
     await runJob(db, "daily", (log) => dailyJob(db, cfg, opts, log));
     fetchSpy.mockRestore();
@@ -165,46 +170,25 @@ describe("daily job health", () => {
       string,
       { seconds: number; requests: number; rateLimited: number }
     >;
-    expect(Object.keys(timings ?? {}).sort()).toEqual([
-      "backfill",
-      "backtest",
-      "cheap re-checks",
-      "discovery",
-      "market resolution",
-      "scoring",
-    ]);
-    expect(timings.backfill.requests).toBe(WALLETS.length);
-    expect(timings.scoring.requests).toBe(0);
-    expect(timings.backfill.rateLimited).toBe(0);
-    expect(timings.backfill.seconds).toBeGreaterThanOrEqual(0);
+    expect(Object.keys(timings ?? {}).sort()).toEqual(["discovery", "purge", "screening"]);
+    expect(timings.screening.requests).toBe(1);
+    expect(timings.discovery.requests).toBe(0);
+    expect(timings.screening.rateLimited).toBe(0);
   });
 
-  it("exactly half failing is still a run (failures listed in the stats)", async () => {
-    failFirst(3);
-    await runJob(db, "daily", (log) => dailyJob(db, cfg, opts, log));
-    expect((await lastRun()).stats).toMatchObject({ backfill: { traders: 6, failed: 3 } });
-    expect(backtest.recordMonthlySelections).toHaveBeenCalledTimes(1);
-    expect(await succeededRecently(db, "daily")).toBe(true);
-  });
-
-  it("a shrunken run (--limit 5, --per-board, --top) doesn't count as today's run or record picks", async () => {
-    // Regression (J5): a quick local `daily --limit 5` made the scheduled run skip all day
-    // and recorded the month's picks from a 5-trader pool.
+  it("a shrunken run (--limit 5, --per-board) doesn't count as today's run", async () => {
+    // Regression (J5): a quick local `daily --limit 5` made the scheduled run skip all day.
     const small = [
-      { ...opts, discover: { ...opts.discover, maxCandidates: 5 } },
-      { ...opts, discover: { ...opts.discover, perBoard: 10 } },
-      { ...opts, backtest: { ...opts.backtest, topK: 3 } },
+      { discover: { ...opts.discover, maxCandidates: 5 } },
+      { discover: { ...opts.discover, perBoard: 10 } },
     ];
     const runs = [];
     for (const o of small) runs.push(await runJob(db, "daily", (log) => dailyJob(db, cfg, o, log)));
     expect(await succeededRecently(db, "daily")).toBe(false);
-    expect(backtest.recordMonthlySelections).not.toHaveBeenCalled();
-    expect(runs.map((r) => r.full)).toEqual([false, false, false]);
+    expect(runs.map((r) => r.full)).toEqual([false, false]);
     // A bigger-than-default pool is still a full run.
-    await runJob(db, "daily", (log) =>
-      dailyJob(db, cfg, { ...opts, discover: { ...opts.discover, maxCandidates: 300 } }, log),
-    );
-    expect(backtest.recordMonthlySelections).toHaveBeenCalledTimes(1);
+    const big = { discover: { ...opts.discover, maxCandidates: 1000 } };
+    await runJob(db, "daily", (log) => dailyJob(db, cfg, big, log));
     expect(await succeededRecently(db, "daily")).toBe(true);
   });
 });

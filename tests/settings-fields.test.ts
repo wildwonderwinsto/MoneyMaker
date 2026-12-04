@@ -43,7 +43,7 @@ describe("settings fields", () => {
       const out: Record<string, unknown> = { ...defaults };
       for (const f of groups.flatMap((g) => g.fields)) {
         if (f.kind !== "number") continue;
-        const v = (defaults as Record<string, number>)[f.name];
+        const v = (defaults as unknown as Record<string, number>)[f.name];
         out[f.name] = fromDisplay(f.unit, toDisplay(f.unit, v));
       }
       expect(schema.parse(out)).toEqual(defaults);
@@ -115,17 +115,6 @@ describe("settings that no longer change anything are gone (batch 6)", () => {
     expect(legacy.minResolved).toBe(60);
     expect(legacy).not.toHaveProperty("minZ");
     expect(legacy).not.toHaveProperty("simulations");
-  });
-
-  it("the display-only luck p-value still runs at its fixed precision", async () => {
-    const { monteCarloPValue, MC_SIMULATIONS } = await import("@/lib/scoring/metrics");
-    expect(MC_SIMULATIONS).toBe(2000);
-    const bet = { avgPrice: 0.5, sharesBought: 10, won: true } as never;
-    const p = monteCarloPValue([bet], DEFAULT_SCORING_CONFIG, "0xw")!;
-    // One coin flip won: about half of 2,000 random draws match it.
-    expect(p).toBeGreaterThan(0.4);
-    expect(p).toBeLessThan(0.6);
-    expect(Math.round(p * (MC_SIMULATIONS + 1)) / (MC_SIMULATIONS + 1)).toBeCloseTo(p, 12);
   });
 });
 

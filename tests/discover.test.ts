@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { Db } from "@/lib/db/client";
-import { hiddenTraders } from "@/lib/db/schema";
+import { blockedWallets, traders } from "@/lib/db/schema";
 import { DEFAULT_DISCOVER, discoverCandidates, discoveryScore } from "@/lib/jobs/discover";
 import * as data from "@/lib/polymarket/data";
 import * as gamma from "@/lib/polymarket/gamma";
@@ -35,7 +35,7 @@ describe("discoveryScore", () => {
   });
 
   it("caps each component so no single factor dominates", () => {
-    expect(discoveryScore({ periods: 9, categories: 9, efficiency: 5 })).toBe(3 + 1 + 3);
+    expect(discoveryScore({ periods: 9, categories: 9, efficiency: 5 })).toBe(2 + 1 + 3);
     expect(discoveryScore({ periods: 0, categories: 0, efficiency: -1 })).toBe(0);
   });
 });
@@ -104,15 +104,18 @@ describe("discoverCandidates", () => {
     const res = await discoverCandidates(
       db,
       cfg,
-      { ...DEFAULT_DISCOVER, categories: ["overall"], timePeriods: ["week", "month", "all"] },
+      { ...DEFAULT_DISCOVER, categories: ["overall"], timePeriods: ["week", "month"] },
       () => {},
     );
 
     expect(res.fromHolders).toBe(1);
-    expect(res.wallets).not.toContain(LOSER);
-    expect(res.wallets).toContain(HOLDER);
-    // Steady (3 windows, 15%) ahead of the whale (1 window, 2%) despite rank 250 vs 1.
-    expect(res.wallets.indexOf(STEADY)).toBeLessThan(res.wallets.indexOf(WHALE));
+    expect(res.ranked).not.toContain(LOSER);
+    expect(res.ranked).toContain(HOLDER);
+    // Steady (2 windows, 15%) ahead of the whale (1 window, 2%) despite rank 250 vs 1.
+    expect(res.ranked.indexOf(STEADY)).toBeLessThan(res.ranked.indexOf(WHALE));
+    // Profiles come back for screening to store; discovery itself writes no trader rows.
+    expect(res.profiles.get(STEADY)?.marketsTraded).toBe(500);
+    expect(await db.select().from(traders)).toHaveLength(0);
   });
 
   it("fails instead of finding 0 candidates when every user-stats lookup fails", async () => {
@@ -134,10 +137,7 @@ describe("discoverCandidates", () => {
     ).rejects.toThrow(/user-stats/);
   });
 
-  it("leaves out traders the admin hid, so they don't take a candidate slot", async () => {
-    // Regression (J7): a hidden trader was still discovered, backfilled and scored, using
-    // one of the capped slots that should have gone to someone who can be copied.
-    await db.insert(hiddenTraders).values({ wallet: WHALE });
+  const twoWallets = () => {
     vi.mocked(data.getLeaderboard).mockResolvedValue({
       data: [entry(WHALE, 1, 2_000_000), entry(STEADY, 2, 40_000)],
       pagination: { has_more: false, next_cursor: null },
@@ -147,14 +147,41 @@ describe("discoverCandidates", () => {
     vi.mocked(data.getUserStats).mockImplementation(async (wallet) =>
       wallet === WHALE ? stats(wallet, 9_000_000, 10_000_000) : stats(wallet, 120_000, 800_000),
     );
-    const res = await discoverCandidates(
+  };
+  const run = () =>
+    discoverCandidates(
       db,
       cfg,
-      { ...DEFAULT_DISCOVER, maxCandidates: 1, categories: ["overall"], timePeriods: ["week"] },
+      { ...DEFAULT_DISCOVER, categories: ["overall"], timePeriods: ["week"] },
       () => {},
     );
-    expect(res.wallets).toEqual([STEADY]);
-    expect(vi.mocked(data.getUserStats).mock.calls.map((c) => c[0])).not.toContain(WHALE);
-    await db.delete(hiddenTraders);
+  const statsCalls = () => vi.mocked(data.getUserStats).mock.calls.map((c) => c[0]);
+
+  it("never brings back a removed trader, and spends no API call on one", async () => {
+    // Owner rework (2026-12-03): removed traders are never fetched again.
+    await db.insert(blockedWallets).values({ wallet: WHALE, reason: "expired" });
+    twoWallets();
+    const res = await run();
+    expect(res.ranked).toEqual([STEADY]);
+    expect(res.skipped).toBe(1);
+    expect(statsCalls()).not.toContain(WHALE);
+    await db.delete(blockedWallets);
+  });
+
+  it("skips a wallet that failed screening until its cooldown ends", async () => {
+    const day = 86_400_000;
+    await db
+      .insert(traders)
+      .values({ wallet: WHALE, lastCheckedAt: new Date(Date.now() - 3 * day) });
+    twoWallets();
+    expect((await run()).ranked).toEqual([STEADY]);
+
+    // Past the cooldown it is a candidate again.
+    await db
+      .update(traders)
+      .set({ lastCheckedAt: new Date(Date.now() - (cfg.failCooldownDays + 1) * day) });
+    twoWallets();
+    expect((await run()).ranked).toContain(WHALE);
+    await db.delete(traders);
   });
 });

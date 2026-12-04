@@ -22,10 +22,9 @@ import { readEngineStatus } from "@/lib/copy/status";
 import { getDb, type Db } from "@/lib/db/client";
 import {
   appSettings,
-  backtestRuns,
+  blockedWallets,
   equitySnapshots,
   follows,
-  hiddenTraders,
   jobRuns,
   markets,
   paperFills,
@@ -35,117 +34,124 @@ import {
   traderPositions,
   traders,
   traderScores,
-  TIER_ORDER as TIERS,
-  type ScoreTier,
 } from "@/lib/db/schema";
 import { resultRows } from "@/lib/lease";
 import { groupSignals, summarize } from "@/lib/live";
 import { hashRows, memoSlot, reuseUnlessChanged } from "@/lib/page-cache";
 import { getRiskConfig, getScoringConfig } from "@/lib/settings";
 
-import type { TierFilter } from "@/lib/tiers";
+import type { FunnelReport } from "@/lib/jobs/score";
+import type { TraderMetrics } from "@/lib/scoring/metrics";
 
-export type { TierFilter } from "@/lib/tiers";
+/** The Traders page's two tabs (owner rework, 2026-12-03). */
+export type TraderTab = "discover" | "following";
 
-/** Best tier first (Proven > Elite > Verified > Candidate > Watchlist > Rejected). */
-const TIER_ORDER = sql`case ${traderScores.tier} ${sql.join(
-  TIERS.map((t, i) => sql.raw(`when '${t}' then ${i}`)),
-  sql` `,
-)} else ${sql.raw(String(TIERS.length))} end`;
+/** In Discover: shown (surfaced) and not on the follow list. */
+const inDiscover = and(isNotNull(traders.surfacedAt), isNull(follows.wallet));
 
-export async function getTraderList(opts: {
-  tier?: TierFilter;
-  category?: string;
-  limit?: number;
-}) {
+/**
+ * Traders for one tab. Discover: qualified traders waiting for a decision (each for
+ * `discoverDays`). Following: every follow, paused ones too (their unfollow clock runs).
+ */
+export async function getTraderList(opts: { tab: TraderTab; category?: string; limit?: number }) {
   const db = getDb();
-  const tier = opts.tier ?? "verified";
-  const conditions = [];
-  if (tier === "followed") conditions.push(eq(follows.enabled, true));
-  else if (tier !== "all" && tier !== "hidden") conditions.push(eq(traderScores.tier, tier));
-  // Traders the admin said "no" to only show up under the Hidden filter.
-  conditions.push(
-    tier === "hidden" ? isNotNull(hiddenTraders.wallet) : isNull(hiddenTraders.wallet),
-  );
+  const conditions = [opts.tab === "discover" ? inDiscover : isNotNull(follows.wallet)];
   if (opts.category) conditions.push(eq(traderScores.primaryCategory, opts.category));
-
-  return db
+  const rows = await db
     .select({
-      wallet: traderScores.wallet,
-      tier: traderScores.tier,
-      score: traderScores.score,
-      nResolved: traderScores.nResolved,
-      winRate: traderScores.winRate,
-      expectedWinRate: traderScores.expectedWinRate,
-      zSkill: traderScores.zSkill,
-      roi: traderScores.roi,
-      totalPnl: traderScores.totalPnl,
-      profitableMonthsPct: traderScores.profitableMonthsPct,
-      copyAdjRoi: traderScores.copyAdjRoi,
-      topMarketShare: traderScores.topMarketShare,
-      primaryCategory: traderScores.primaryCategory,
-      lastTradeAt: traderScores.lastTradeAt,
-      checks: traderScores.checks,
-      metrics: traderScores.metrics,
+      wallet: traders.wallet,
       name: traders.name,
       profileImage: traders.profileImage,
       xUsername: traders.xUsername,
+      surfacedAt: traders.surfacedAt,
+      score: traderScores.score,
+      qualified: traderScores.qualified,
+      checks: traderScores.checks,
+      metrics: traderScores.metrics,
+      primaryCategory: traderScores.primaryCategory,
+      computedAt: traderScores.computedAt,
       following: follows.enabled,
-      hidden: sql<boolean>`${hiddenTraders.wallet} is not null`,
+      followedAt: follows.createdAt,
+      unfollowedAt: follows.unfollowedAt,
     })
-    .from(traderScores)
-    .innerJoin(traders, eq(traders.wallet, traderScores.wallet))
-    .leftJoin(follows, eq(follows.wallet, traderScores.wallet))
-    .leftJoin(hiddenTraders, eq(hiddenTraders.wallet, traderScores.wallet))
-    .where(conditions.length ? and(...conditions) : undefined)
-    .orderBy(TIER_ORDER, desc(traderScores.score))
-    .limit(opts.limit ?? 120);
+    .from(traders)
+    .leftJoin(traderScores, eq(traderScores.wallet, traders.wallet))
+    .leftJoin(follows, eq(follows.wallet, traders.wallet))
+    .where(and(...conditions))
+    .orderBy(desc(traderScores.score))
+    .limit(opts.limit ?? 200);
+  return rows.map((r) => ({
+    ...r,
+    checks: r.checks ?? [],
+    metrics: (r.metrics ?? null) as (Partial<TraderMetrics> & { copyDelaySeconds?: number }) | null,
+  }));
 }
 export type TraderListItem = Awaited<ReturnType<typeof getTraderList>>[number];
 
-/**
- * How many traders each Traders-page tab holds, counted the way getTraderList filters them
- * (same joins, hidden traders only under Hidden, optional category).
- */
-export async function getTierCounts(category?: string) {
+/** How many traders each tab holds (same filters as getTraderList). */
+export async function getTraderCounts(category?: string) {
   const db = getDb();
-  const isHidden = sql<boolean>`${hiddenTraders.wallet} is not null`;
-  const isFollowed = sql<boolean>`coalesce(${follows.enabled}, false)`;
+  const [row] = await db
+    .select({
+      discover: sql<number>`count(*) filter (where ${inDiscover})::int`,
+      following: sql<number>`count(*) filter (where ${follows.wallet} is not null)::int`,
+    })
+    .from(traders)
+    .leftJoin(traderScores, eq(traderScores.wallet, traders.wallet))
+    .leftJoin(follows, eq(follows.wallet, traders.wallet))
+    .where(category ? eq(traderScores.primaryCategory, category) : undefined);
+  return { discover: row?.discover ?? 0, following: row?.following ?? 0 };
+}
+
+/** The last daily run's funnel report (null before the first screening run). */
+export async function getLastFunnel() {
+  const [run] = await getDb()
+    .select({ stats: jobRuns.stats, at: jobRuns.finishedAt })
+    .from(jobRuns)
+    .where(and(eq(jobRuns.job, "daily"), eq(jobRuns.status, "ok")))
+    .orderBy(desc(jobRuns.startedAt))
+    .limit(1);
+  const funnel = (run?.stats as { funnel?: FunnelReport } | null)?.funnel;
+  return funnel && run?.at ? { funnel, at: run.at } : null;
+}
+
+/** Copy P&L per leader (realized + open marked to the latest price). */
+async function copyResultsByTrader(db: Db, accountId: number) {
   const rows = await db
     .select({
-      tier: traderScores.tier,
-      hidden: isHidden,
-      followed: isFollowed,
-      n: sql<number>`count(*)::int`,
+      wallet: paperPositions.sourceWallet,
+      pnl: sql<number>`sum(${paperPositions.realizedPnl} + case when ${paperPositions.status} = 'open' then ${paperPositions.shares} * coalesce(${paperPositions.currentPrice}, ${paperPositions.avgPrice}) - ${paperPositions.costBasis} else 0 end)::float8`,
+      open: sql<number>`count(*) filter (where ${paperPositions.status} = 'open')::int`,
+      finished: sql<number>`count(*) filter (where ${paperPositions.status} <> 'open')::int`,
     })
-    .from(traderScores)
-    .innerJoin(traders, eq(traders.wallet, traderScores.wallet))
-    .leftJoin(follows, eq(follows.wallet, traderScores.wallet))
-    .leftJoin(hiddenTraders, eq(hiddenTraders.wallet, traderScores.wallet))
-    .where(category ? eq(traderScores.primaryCategory, category) : undefined)
-    .groupBy(traderScores.tier, isHidden, isFollowed);
-  const shown = rows.filter((r) => !r.hidden);
-  const tiers: Partial<Record<ScoreTier, number>> = {};
-  for (const r of shown) tiers[r.tier] = (tiers[r.tier] ?? 0) + r.n;
-  const sum = (list: typeof rows) => list.reduce((a, r) => a + r.n, 0);
-  return {
-    tiers,
-    all: sum(shown),
-    followed: sum(shown.filter((r) => r.followed)),
-    hidden: sum(rows.filter((r) => r.hidden)),
-  };
+    .from(paperPositions)
+    .where(eq(paperPositions.accountId, accountId))
+    .groupBy(paperPositions.sourceWallet);
+  return new Map(rows.map((r) => [r.wallet, r]));
+}
+
+/** Paper results of each leader you copy, for the Following tab. */
+export async function getCopyResults() {
+  const db = getDb();
+  const account = await ensureDefaultAccount(db);
+  return copyResultsByTrader(db, account.id);
 }
 
 export async function getTrader(wallet: string) {
   const db = getDb();
   const [row] = await db
-    .select({ trader: traders, score: traderScores, follow: follows, hidden: hiddenTraders })
+    .select({ trader: traders, score: traderScores, follow: follows })
     .from(traders)
     .leftJoin(traderScores, eq(traderScores.wallet, traders.wallet))
     .leftJoin(follows, eq(follows.wallet, traders.wallet))
-    .leftJoin(hiddenTraders, eq(hiddenTraders.wallet, traders.wallet))
     .where(eq(traders.wallet, wallet));
-  if (!row) return null;
+  if (!row) {
+    const [blocked] = await db
+      .select()
+      .from(blockedWallets)
+      .where(eq(blockedWallets.wallet, wallet));
+    return blocked ? { removed: blocked } : null;
+  }
 
   const [positions, pnl] = await Promise.all([
     db
@@ -161,7 +167,7 @@ export async function getTrader(wallet: string) {
       .where(eq(traderPnlDaily.wallet, wallet))
       .orderBy(asc(traderPnlDaily.day)),
   ]);
-  return { ...row, positions, pnl };
+  return { ...row, removed: null, positions, pnl };
 }
 
 /** What became of a signal: the P&L it locked in, or how its copied position is doing. */
@@ -287,23 +293,18 @@ export async function getLast24hSummary(now = Date.now()) {
 }
 
 export async function getFollowList() {
-  return (
-    getDb()
-      .select({
-        follow: follows,
-        name: traders.name,
-        profileImage: traders.profileImage,
-        tier: traderScores.tier,
-        score: traderScores.score,
-      })
-      .from(follows)
-      .leftJoin(traders, eq(traders.wallet, follows.wallet))
-      .leftJoin(traderScores, eq(traderScores.wallet, follows.wallet))
-      // Hiding deletes the follow; this covers rows left by older versions.
-      .leftJoin(hiddenTraders, eq(hiddenTraders.wallet, follows.wallet))
-      .where(isNull(hiddenTraders.wallet))
-      .orderBy(desc(follows.enabled), desc(follows.createdAt))
-  );
+  return getDb()
+    .select({
+      follow: follows,
+      name: traders.name,
+      profileImage: traders.profileImage,
+      qualified: traderScores.qualified,
+      score: traderScores.score,
+    })
+    .from(follows)
+    .leftJoin(traders, eq(traders.wallet, follows.wallet))
+    .leftJoin(traderScores, eq(traderScores.wallet, follows.wallet))
+    .orderBy(desc(follows.enabled), desc(follows.createdAt));
 }
 
 /**
@@ -313,7 +314,7 @@ export async function getFollowList() {
 export async function getHomeOverview() {
   const db = getDb();
   const account = await ensureDefaultAccount(db);
-  const [state, [totals], followList, perTrader] = await Promise.all([
+  const [state, [totals], followList, results] = await Promise.all([
     loadAccountState(db, account.id),
     db
       .select({
@@ -324,17 +325,8 @@ export async function getHomeOverview() {
       .from(paperPositions)
       .where(eq(paperPositions.accountId, account.id)),
     getFollowList(),
-    db
-      .select({
-        wallet: paperPositions.sourceWallet,
-        pnl: sql<number>`sum(${paperPositions.realizedPnl} + case when ${paperPositions.status} = 'open' then ${paperPositions.shares} * coalesce(${paperPositions.currentPrice}, ${paperPositions.avgPrice}) - ${paperPositions.costBasis} else 0 end)::float8`,
-        open: sql<number>`count(*) filter (where ${paperPositions.status} = 'open')::int`,
-      })
-      .from(paperPositions)
-      .where(eq(paperPositions.accountId, account.id))
-      .groupBy(paperPositions.sourceWallet),
+    copyResultsByTrader(db, account.id),
   ]);
-  const results = new Map(perTrader.map((r) => [r.wallet, r]));
   const unrealized = state.open.reduce(
     (a, p) => a + p.shares * (p.currentPrice ?? p.avgPrice) - p.costBasis,
     0,
@@ -355,7 +347,7 @@ export async function getHomeOverview() {
         wallet: f.follow.wallet,
         name: f.name,
         profileImage: f.profileImage,
-        tier: f.tier,
+        qualified: f.qualified,
         pnl: results.get(f.follow.wallet)?.pnl ?? 0,
         open: results.get(f.follow.wallet)?.open ?? 0,
       }))
@@ -730,10 +722,6 @@ export async function getPosition(id: number) {
   };
 }
 export type PositionDetail = NonNullable<Awaited<ReturnType<typeof getPosition>>>;
-
-export async function getBacktests(limit = 10) {
-  return getDb().select().from(backtestRuns).orderBy(desc(backtestRuns.createdAt)).limit(limit);
-}
 
 export async function getJobRuns(limit = 10) {
   return getDb().select().from(jobRuns).orderBy(desc(jobRuns.startedAt)).limit(limit);

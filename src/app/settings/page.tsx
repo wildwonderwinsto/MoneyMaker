@@ -4,7 +4,7 @@ import Link from "next/link";
 import { connection } from "next/server";
 import { Suspense } from "react";
 
-import { Avatar, PageHeader, TierBadge } from "@/components/common";
+import { Avatar, PageHeader, StatusBadge } from "@/components/common";
 import { AddFollowForm, UnlockForm } from "@/components/forms";
 import { FollowRowControls, LockButton } from "@/components/settings-forms";
 import { SettingsEditor } from "@/components/settings/settings-editor";
@@ -33,7 +33,7 @@ export default function SettingsPage() {
     <>
       <PageHeader
         title="Settings"
-        description="Who to copy, how fast, how much to risk, and how strict trader verification is. Every setting explains what it does."
+        description="Who to copy, how fast, how much to risk, and how strict trader screening is. Every setting explains what it does."
       />
       <Suspense fallback={<Skeleton className="h-[600px] rounded-xl" />}>
         <SettingsContent />
@@ -110,7 +110,7 @@ async function SettingsContent() {
         <CardContent className="space-y-4 px-4 sm:px-6">
           {followList.length === 0 ? (
             <p className="text-muted-foreground text-sm">
-              Not following anyone yet. Pick verified traders on the{" "}
+              Not following anyone yet. Pick traders in Discover on the{" "}
               <Link href="/traders" className="underline">
                 Traders
               </Link>{" "}
@@ -118,7 +118,7 @@ async function SettingsContent() {
             </p>
           ) : (
             <ul className="divide-y">
-              {followList.map(({ follow: f, name, tier }) => (
+              {followList.map(({ follow: f, name, qualified }) => (
                 // One layout per width, whatever the name's length: phones put the controls
                 // on their own line under the name; from sm they sit at the end of the row.
                 <li
@@ -134,7 +134,7 @@ async function SettingsContent() {
                       {traderName({ name, wallet: f.wallet })}
                     </Link>
                     <p className="text-muted-foreground mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
-                      {tier && <TierBadge tier={tier} />}
+                      {qualified === false && <StatusBadge qualified={false} />}
                       <span className="whitespace-nowrap">since {timeAgo(f.createdAt)}</span>
                     </p>
                   </div>
@@ -170,9 +170,10 @@ async function SettingsContent() {
 
       <Card className="gap-4 py-4 sm:gap-6 sm:py-6">
         <CardHeader className="px-4 sm:px-6">
-          <CardTitle>Trader verification rules</CardTitle>
+          <CardTitle>Trader screening rules</CardTitle>
           <CardDescription>
-            What a trader must pass to be Verified. Applied at the next daily scoring run.
+            What a trader must pass to appear in Discover, and how long they stay. Applied at the
+            next daily run.
           </CardDescription>
         </CardHeader>
         <CardContent className="px-3 sm:px-6">

@@ -51,13 +51,12 @@ export function StartOver() {
       <ul className="text-muted-foreground list-disc space-y-1 pl-5 text-xs leading-normal">
         <li>
           <span className="text-foreground">Deleted:</span> every trader, score and position; the
-          follow and hidden lists; the paper account&apos;s trades and history (it goes back to its
-          starting balance); live signals; backtests and the saved monthly picks (the
-          backtest&apos;s track record starts again); market data and job history.
+          follow list; the paper account&apos;s trades and history (it goes back to its starting
+          balance); live signals; market data and job history.
         </li>
         <li>
-          <span className="text-foreground">Kept:</span> your copy-engine and scoring settings, and
-          your personal bets.
+          <span className="text-foreground">Kept:</span> your copy-engine and screening settings,
+          the list of removed traders (they still won&apos;t be suggested), and your personal bets.
         </li>
         <li>There&apos;s no undo. The next daily run discovers traders again.</li>
       </ul>

@@ -1,97 +1,103 @@
 import { z } from "zod";
 
 /**
- * Thresholds for verifying a trader. Stored in app_settings ("scoring") and editable
- * from the Settings page; every field has a sensible default.
+ * Screening thresholds (owner rework, 2026-12-03). Stored in app_settings ("screening") and
+ * editable from the Settings page; every field has a default.
+ *
+ * The funnel runs cheap stages first:
+ *   Stage 0  discovery pre-filter (lifetime stats, one call per wallet)
+ *   Stage 1  pace + weekly consistency (daily P&L and trade counts, one call)
+ *   Stage 2  positions over the last `windowDays` (sample, edge, concentration, bots,
+ *            copyable share)
+ *   Stage 3  copy replay (copied `copyDelaySeconds` late, with slippage and fees)
+ * A trader qualifies when every hard check passes and at most `maxSoftMisses` soft ones miss.
  */
+export const PURGE_MODES = ["off", "report", "on"] as const;
+export type PurgeMode = (typeof PURGE_MODES)[number];
+
 export const ScoringConfigSchema = z
   .object({
-    /** Minimum resolved markets (sample size). */
-    minResolved: z.number().int().min(1).default(50),
-    /** Minimum distinct events, so 40 bets on one election don't count as 40 samples. */
-    minEvents: z.number().int().min(1).default(25),
-    /**
-     * Sequential skill test (owner decision 2026-11-09, design S2): smallest edge worth
-     * copying, in win-probability points. A Candidate is Rejected once their post-pick bets
-     * show, with 95% confidence, an edge below this.
-     */
-    minEdge: z.number().min(0.01).max(0.3).default(0.05),
-    /** A Candidate not proven skilled this many days after the holdout began is Rejected. */
-    maxCandidateDays: z.number().int().min(30).default(180),
-    /** False discovery rate for the Monte Carlo skill test across all candidates. */
-    fdrQ: z.number().min(0).max(1).default(0.1),
-    /** Entry prices outside this band are near-certain and excluded from skill tests. */
-    minEntryPrice: z.number().min(0).max(1).default(0.02),
-    maxEntryPrice: z.number().min(0).max(1).default(0.98),
+    // Stage 0 ---------------------------------------------------------------------------
+    /** Lifetime distinct markets traded (user-stats), before any closer look. */
+    minMarketsTraded: z.number().int().min(1).default(30),
+    /** Bot ceiling, lifetime and last 30 days. Above 0. */
+    maxTradesPerDay: z.number().gt(0).default(200),
+
+    // Stage 1: pace and consistency -----------------------------------------------------
+    /** Soft: traded within this many days. */
+    maxDaysSinceTrade: z.number().min(0.5).max(60).default(5),
+    /** Hard: no trade for longer than this disqualifies. */
+    hardMaxDaysSinceTrade: z.number().min(1).max(90).default(7),
+    /** Of the last 4 weeks, weeks with at least one trade. */
+    minActiveWeeks4: z.number().int().min(0).max(4).default(3),
+    /** Days with a trade in the last 30. */
+    minActiveDays30: z.number().int().min(0).max(30).default(8),
+    /** Of the last 12 weeks, weeks with at least one trade (the consistency sample). */
+    minActiveWeeks12: z.number().int().min(1).max(12).default(6),
+    /** Share of those active weeks that made money. */
+    minProfitableWeeksPct: z.number().min(0).max(1).default(0.6),
+    /** Net profit over `windowDays` ÷ the worst drawdown inside it. */
+    minRecoveryFactor: z.number().min(0).default(1.5),
+
+    // Stage 2: positions over the window ------------------------------------------------
+    /** The look-back window for Stage 1's long-range numbers and all of Stage 2. */
+    windowDays: z.number().int().min(30).max(365).default(90),
+    minResolved: z.number().int().min(1).default(30),
+    minEvents: z.number().int().min(1).default(15),
     /** ROI shrinkage strength: roiShrunk = roi * n / (n + k). */
     roiShrinkK: z.number().min(0).max(1000).default(30),
-    minRoiShrunk: z.number().default(0.05),
-    /** One-hit-wonder guards (share of gross profit). */
-    maxTopMarketShare: z.number().min(0).max(1).default(0.25),
-    maxTop3Share: z.number().min(0).max(1).default(0.5),
-    /** Consistency. */
-    minMonths: z.number().int().min(1).default(3),
-    minProfitableMonthsPct: z.number().min(0).max(1).default(0.6),
-    /** Net profit / worst peak-to-trough drawdown (scale-free). */
-    minRecoveryFactor: z.number().default(2),
-    /** Copyability. */
-    copyDelaySeconds: z.number().int().min(0).default(120),
-    /** Added to the delayed mid price to approximate crossing the spread (price points). */
-    copySlippage: z.number().min(0).max(0.1).default(0.01),
-    minCopyAdjRoi: z.number().default(0),
-    /**
-     * The copy check uses a cautious copy return: the stake-weighted average minus this many
-     * standard errors (1.28 ≈ 90% one-sided confidence; 0 = the plain average). A few big
-     * bets can dominate the average, so it is noisy.
-     */
-    copyRoiZ: z.number().min(0).max(3).default(1.28),
-    /**
-     * Hard guard (owner decision 2026-11-09): Rejected when copying clearly loses money — the
-     * stake-weighted copy return plus this many standard errors is still below 0. The skill
-     * test counts bets, not dollars, so this is what catches "many small wins, big losses".
-     */
-    copyLossZ: z.number().min(0).max(4).default(2),
-    /** Fewer replayed copies than this = not enough evidence; the copy check can't pass. */
-    minCopyReplays: z.number().int().min(1).default(25),
-    /** Above 0: at 0 or below every trader would count as a bot. */
-    maxTradesPerDay: z.number().gt(0).default(200),
+    minRoiShrunk: z.number().default(0.03),
+    /** Wins beyond what entry prices predicted (z-score over the window). */
+    minZSkill: z.number().min(-3).max(10).default(1),
+    /** Entry prices outside this band are near-certain and excluded from the edge test. */
+    minEntryPrice: z.number().min(0).max(1).default(0.02),
+    maxEntryPrice: z.number().min(0).max(1).default(0.98),
+    /** Hard: biggest single win ≤ this share of gross profit (one-hit wonders). */
+    maxTopMarketShare: z.number().min(0).max(1).default(0.3),
+    maxTop3Share: z.number().min(0).max(1).default(0.6),
     maxBothSidesRatio: z.number().min(0).max(1).default(0.3),
     minMedianHoldHours: z.number().min(0).default(2),
-    /** Recent performance (out of sample) and activity. */
-    oosDays: z.number().int().min(7).default(60),
-    minOosRoi: z.number().default(0),
-    maxDaysSinceTrade: z.number().int().min(1).default(14),
-    /** Composite score needed for the Elite tier (0–100). */
-    eliteScore: z.number().min(0).max(100).default(70),
-    /**
-     * Proven tier (owner, 2026-11-10): a Verified/Elite trader whose copies since they became
-     * Verified (replayed like the copy check) cover at least this many days…
-     */
-    provenMinDays: z.number().int().min(14).max(365).default(30),
-    /**
-     * …and at least this many copied bets, with a cautious copy return (copyRoiZ) above 0.
-     * At most 150: the since-Verified sample is capped at the job's replaysPerTrader (150),
-     * so a higher bar could never be met.
-     */
-    provenMinCopies: z.number().int().min(20).max(150).default(50),
+    /** New positions in the last 30 days the copy engine would actually copy. */
+    minCopyableBuys30d: z.number().int().min(0).default(8),
+    /** Copyable share of all new positions in the last 30 days. */
+    minCopyableShare: z.number().min(0).max(1).default(0.5),
+
+    // Stage 3: copy replay --------------------------------------------------------------
+    copyDelaySeconds: z.number().int().min(0).default(120),
+    /** Added to the delayed price to approximate crossing the spread (price points). */
+    copySlippage: z.number().min(0).max(0.1).default(0.01),
+    copyLookbackDays: z.number().int().min(14).max(180).default(60),
+    /** Fewer replayed copies than this = not measured. */
+    minCopyReplays: z.number().int().min(1).default(20),
+    /** Hard: copying clearly loses when mean + this many standard errors is still below 0. */
+    copyLossZ: z.number().min(0).max(4).default(2),
+
+    // Verdict and lifecycle ---------------------------------------------------------------
+    /** Soft checks a trader may miss and still qualify (the leeway). */
+    maxSoftMisses: z.number().int().min(0).max(5).default(1),
+    /** Days a qualified trader stays in Discover before being purged and blocked. */
+    discoverDays: z.number().int().min(1).max(60).default(7),
+    /** Days after unfollowing before a trader is purged and blocked. */
+    unfollowedDays: z.number().int().min(1).max(60).default(7),
+    /** A wallet that failed screening is re-screened after this many days. */
+    failCooldownDays: z.number().int().min(1).max(180).default(14),
+    /** off = never purge; report = log what would be purged; on = purge and block. */
+    purgeMode: z.enum(PURGE_MODES).default("report"),
   })
   .refine((c) => c.minEntryPrice <= c.maxEntryPrice, {
     message: "Minimum entry price can't be above the maximum entry price",
     path: ["minEntryPrice"],
+  })
+  .refine((c) => c.maxDaysSinceTrade <= c.hardMaxDaysSinceTrade, {
+    message: "The soft days-since-trade limit can't be above the hard one",
+    path: ["maxDaysSinceTrade"],
   });
 
-export type ScoringConfig = z.infer<typeof ScoringConfigSchema> & {
-  /**
-   * Not a setting (removed in batch 6: nothing depends on it): Monte Carlo draws for the
-   * display-only luck p-value. Defaults to MC_SIMULATIONS; quick internal runs pass fewer.
-   */
-  simulations?: number;
-};
+export type ScoringConfig = z.infer<typeof ScoringConfigSchema>;
 
 /**
- * Bot check, recent part (owner decision 2026-11-08, "mostly"): a wallet whose last 30 days
- * are more than this share redeems / merges / conversions is a bot, not a copyable trader.
- * Shared by scoring and the backtest's baseline.
+ * Bot check, recent part: a wallet whose last 30 days are more than this share redeems /
+ * merges / conversions is a bot, not a copyable trader.
  */
 export const MAX_REDEEM_MERGE_SHARE = 0.5;
 

@@ -42,6 +42,7 @@ describe("start over", () => {
     expect([...WIPED_TABLES, ...KEPT_TABLES].sort()).toEqual(all);
     expect(KEPT_TABLES).toEqual([
       "app_settings",
+      "blocked_wallets",
       "custom_bets",
       "custom_fills",
       "custom_portfolios",
@@ -59,21 +60,8 @@ describe("start over", () => {
       .where(sql`id = ${account.id}`);
     await db.insert(schema.traders).values({ wallet: "0xa" });
     await db.insert(schema.follows).values({ wallet: "0xa" });
-    await db.insert(schema.hiddenTraders).values({ wallet: "0xb" });
-    await db.insert(schema.traderScores).values({
-      wallet: "0xa",
-      tier: "elite",
-      score: 80,
-      passed: true,
-      nResolved: 1,
-      nEvents: 1,
-    });
-    await db.insert(schema.monthlySelections).values({
-      month: "2026-11",
-      method: "strategy",
-      wallet: "0xa",
-      rank: 1,
-    });
+    await db.insert(schema.blockedWallets).values({ wallet: "0xb", reason: "dismissed" });
+    await db.insert(schema.traderScores).values({ wallet: "0xa", score: 80, qualified: true });
     const [pos] = await db
       .insert(schema.paperPositions)
       .values({
@@ -100,6 +88,8 @@ describe("start over", () => {
     const r = await startOver(db, START_OVER_CONFIRM);
     expect(r.ok).toBe(true);
     for (const t of WIPED_TABLES) expect(await count(t), t).toBe(0);
+    // Removed traders stay removed.
+    expect(await count("blocked_wallets")).toBe(1);
     // Settings stay.
     expect((await getRiskConfig(db)).minLeaderUsd).toBe(77);
     // The paper account is back to its starting balance, with a fresh start date.

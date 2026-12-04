@@ -22,13 +22,12 @@ const LABELS: Record<string, [string, string]> = {
   signals: ["Signals", "Every followed trade the engine saw, with its decision"],
   markets: ["Markets", "Cached market details and results"],
   trader_pnl_daily: ["Daily trader P&L", "Profit per trader per day"],
-  trader_scores: ["Trader scores", "Daily verification results"],
-  traders: ["Traders", "Profiles of discovered traders"],
+  trader_scores: ["Trader scores", "Latest screening results (Discover and followed traders)"],
+  traders: ["Traders", "Screened traders (failed ones only until their re-check)"],
   equity_snapshots: ["Equity history", "Paper equity every 5 minutes"],
   paper_fills: ["Paper fills", "Simulated buys, sells and settlements"],
   paper_positions: ["Paper positions", "Copied positions"],
-  backtest_runs: ["Backtests", "Saved backtest results"],
-  monthly_selections: ["Monthly picks", "Traders selected each month"],
+  blocked_wallets: ["Removed traders", "Wallets never to suggest again"],
   job_runs: ["Job runs", "Background job history"],
 };
 const labelOf = (name: string) =>

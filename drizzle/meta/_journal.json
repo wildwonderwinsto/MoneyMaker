@@ -141,6 +141,20 @@
       "when": 1796009563516,
       "tag": "0019_drop_unused_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1796360343425,
+      "tag": "0020_screening_rework",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1796360376299,
+      "tag": "0021_drop_tiers_and_backtest",
+      "breakpoints": true
     }
   ]
 }

@@ -1,23 +1,15 @@
 "use client";
 
-import { EyeOff, RotateCcw } from "lucide-react";
+import { X } from "lucide-react";
 import { useState, useTransition } from "react";
 
-import { setHiddenAction } from "@/app/actions";
-import { confirmHide } from "@/components/hide-confirm";
+import { dismissTraderAction } from "@/app/actions";
+import { confirmDismiss } from "@/components/hide-confirm";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
-/** Admin: say "no" to a trader (hide + stop copying), or restore a hidden one. */
-export function HideButton({
-  wallet,
-  hidden,
-  size = "sm",
-}: {
-  wallet: string;
-  hidden: boolean;
-  size?: "sm" | "default";
-}) {
+/** Admin: say "no" to a trader for good (stop copying, sell copies, delete, block). */
+export function HideButton({ wallet, size = "sm" }: { wallet: string; size?: "sm" | "default" }) {
   const [pending, start] = useTransition();
   const [error, setError] = useState<string | null>(null);
   const button = (
@@ -25,23 +17,19 @@ export function HideButton({
       size={size}
       variant="ghost"
       disabled={pending}
-      className={hidden ? undefined : "text-muted-foreground hover:text-no"}
-      title={
-        hidden
-          ? "Show this trader in Top traders again"
-          : "Not interested: hide from Top traders, unfollow, and sell what was copied from them"
-      }
+      className="text-muted-foreground hover:text-no"
+      title="Not interested: remove for good and never suggest again"
       onClick={() => {
-        if (!confirmHide(hidden, (m) => window.confirm(m))) return;
+        if (!confirmDismiss((m) => window.confirm(m))) return;
         start(async () => {
           setError(null);
-          const res = await setHiddenAction(wallet, !hidden);
+          const res = await dismissTraderAction(wallet);
           if (!res.ok) setError(res.message);
         });
       }}
     >
-      {hidden ? <RotateCcw aria-hidden /> : <EyeOff aria-hidden />}
-      {hidden ? "Restore" : "No"}
+      <X aria-hidden />
+      No
     </Button>
   );
   if (!error) return button;

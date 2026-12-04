@@ -1,6 +1,6 @@
 "use server";
 
-import { and, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { refresh } from "next/cache";
 import { headers } from "next/headers";
 import { z } from "zod";
@@ -17,12 +17,13 @@ import {
   type ExitResult,
 } from "@/lib/copy/tick";
 import { getDb } from "@/lib/db/client";
-import { cursors, follows, hiddenTraders } from "@/lib/db/schema";
+import { blockedWallets, cursors, follows } from "@/lib/db/schema";
 import { env } from "@/lib/env";
 import { usd } from "@/lib/format";
 import { allowAttempt, clearAttempts, limiterKey } from "@/lib/rate-limit";
 import { ScoringConfigSchema } from "@/lib/scoring/config";
-import { getRiskConfig, writeSettingIfUnchanged } from "@/lib/settings";
+import { purgeWallets } from "@/lib/jobs/lifecycle";
+import { getRiskConfig, SCORING_KEY, writeSettingIfUnchanged } from "@/lib/settings";
 import { startOver } from "@/lib/start-over";
 
 export interface ActionResult {
@@ -91,39 +92,42 @@ export async function setFollowAction(wallet: string, enabled: boolean): Promise
       if (enabled) {
         // Re-following starts fresh from now instead of replaying missed trades.
         await tx.delete(cursors).where(eq(cursors.wallet, w));
-        await tx.delete(hiddenTraders).where(eq(hiddenTraders.wallet, w));
+        // Following a blocked wallet (pasted in) is the owner's explicit override.
+        await tx.delete(blockedWallets).where(eq(blockedWallets.wallet, w));
       }
+      // Pausing starts the unfollow clock (purged and blocked after `unfollowedDays`).
+      const unfollowedAt = enabled ? null : new Date();
       await tx
         .insert(follows)
-        .values({ wallet: w, enabled })
-        .onConflictDoUpdate({ target: follows.wallet, set: { enabled } });
+        .values({ wallet: w, enabled, unfollowedAt })
+        .onConflictDoUpdate({ target: follows.wallet, set: { enabled, unfollowedAt } });
     });
     await notifyEngine();
     return enabled
       ? "Following — new trades will be paper-copied"
-      : "Unfollowed — no new copies. Open copies still close when this trader sells.";
+      : "Paused — no new copies. Open copies still close when this trader sells. Removed for good after the unfollow period unless you resume.";
   });
 }
 
-/** Drop a paused trader from the follow list. Open copies still close on their sells. */
+/** Drop a paused trader for good: data deleted, blocked. Open copies still close on their sells. */
 export async function removeFollowAction(wallet: string): Promise<ActionResult> {
   return adminOnly(async () => {
     const w = Wallet.parse(wallet);
-    const removed = await getDb()
-      .delete(follows)
-      .where(and(eq(follows.wallet, w), eq(follows.enabled, false)))
-      .returning({ wallet: follows.wallet });
-    if (removed.length === 0) throw new Error("Pause copying before removing a trader");
+    const db = getDb();
+    const [row] = await db.select().from(follows).where(eq(follows.wallet, w));
+    if (!row) throw new Error("Not on your list");
+    if (row.enabled) throw new Error("Pause copying before removing a trader");
+    await purgeWallets(db, [{ wallet: w, reason: "unfollowed" }]);
     await notifyEngine();
-    return "Removed from your list";
+    return "Removed for good — they won't be suggested again";
   });
 }
 
-function hideMessage(r: ExitResult): string {
+function dismissMessage(r: ExitResult): string {
   if (r.skipped) {
-    return "Hidden and unfollowed. The engine was busy, so open copies weren't sold; they'll close when this trader sells.";
+    return "Removed for good. The engine was busy, so open copies weren't sold; they'll close when this trader sells.";
   }
-  const parts = ["Hidden and unfollowed"];
+  const parts = ["Removed for good"];
   if (r.sold > 0) {
     parts.push(
       `sold ${r.sold} open position${r.sold === 1 ? "" : "s"} for ${usd(r.proceeds)} (${usd(r.pnl, { sign: true })})`,
@@ -151,25 +155,25 @@ export async function addFollowAction(_prev: ActionResult | null, form: FormData
 }
 
 /**
- * Say "no" to a trader: hide them from Top traders, delete the follow, and sell whatever
- * was copied from them (and its hedges) right away.
+ * Say "no" to a trader (owner rework, 2026-12-03): stop copying, sell whatever was copied
+ * from them (and its hedges) right away, delete their research data and block the wallet so
+ * it is never suggested again.
  */
-export async function setHiddenAction(wallet: string, hidden: boolean): Promise<ActionResult> {
+export async function dismissTraderAction(wallet: string): Promise<ActionResult> {
   return adminOnly(async () => {
     const w = Wallet.parse(wallet);
     const db = getDb();
-    if (hidden) {
-      await db.transaction(async (tx) => {
-        await tx.insert(hiddenTraders).values({ wallet: w }).onConflictDoNothing();
-        await tx.delete(follows).where(eq(follows.wallet, w));
-        await tx.delete(cursors).where(eq(cursors.wallet, w));
-      });
-      const exit = await exitTrader(db, w);
-      await notifyEngine();
-      return hideMessage(exit);
-    }
-    await db.delete(hiddenTraders).where(eq(hiddenTraders.wallet, w));
-    return "Restored to Top traders";
+    await db.transaction(async (tx) => {
+      await tx
+        .insert(blockedWallets)
+        .values({ wallet: w, reason: "dismissed" })
+        .onConflictDoNothing();
+      await tx.delete(follows).where(eq(follows.wallet, w));
+    });
+    const exit = await exitTrader(db, w);
+    await purgeWallets(db, [{ wallet: w, reason: "dismissed" }]);
+    await notifyEngine();
+    return dismissMessage(exit);
   });
 }
 
@@ -241,11 +245,12 @@ export async function saveSettingsAction(
     const schema = kind === "risk" ? RiskConfigSchema : ScoringConfigSchema;
     const parsed = schema.safeParse(values);
     if (!parsed.success) throw new Error(z.prettifyError(parsed.error));
-    await writeSettingIfUnchanged(getDb(), kind, schema, base, parsed.data);
+    const key = kind === "risk" ? "risk" : SCORING_KEY;
+    await writeSettingIfUnchanged(getDb(), key, schema, base, parsed.data);
     if (kind === "risk") await notifyEngine();
     return kind === "risk"
       ? "Saved — the copy engine uses these from its next trade"
-      : "Saved — applies from the next daily scoring run";
+      : "Saved — applies from the next daily screening run";
   });
 }
 

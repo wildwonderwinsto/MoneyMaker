@@ -4,17 +4,26 @@ import Link from "next/link";
 import { connection } from "next/server";
 import { Suspense } from "react";
 
-import { Avatar, MarketThumb, PageHeader, Signed, StatTile, TierBadge } from "@/components/common";
+import {
+  Avatar,
+  MarketThumb,
+  PageHeader,
+  Signed,
+  StatTile,
+  StatusBadge,
+} from "@/components/common";
 import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { num, pct, timeAgo, traderName, usd } from "@/lib/format";
+import { funnelLine } from "@/lib/jobs/score";
 import { groupSignals } from "@/lib/live";
 import {
   getEngineStatus,
   getHomeOverview,
   getLast24hSummary,
+  getLastFunnel,
   getSignals,
-  getTierCounts,
+  getTraderCounts,
   type EngineStatusView,
   type HomeOverview,
   type SignalRow,
@@ -28,7 +37,7 @@ export default function HomePage() {
     <>
       <PageHeader
         title="Overview"
-        description="MoneyMaker finds Polymarket traders who win by skill, not luck, and copies their trades with paper money at real prices. Here is how it's going."
+        description="MoneyMaker finds active Polymarket traders who make money most weeks and still profit when copied late, and copies their trades with paper money at real prices. Here is how it's going."
       />
       <Suspense fallback={<HomeSkeleton />}>
         <HomeContent />
@@ -39,13 +48,14 @@ export default function HomePage() {
 
 async function HomeContent() {
   await connection();
-  const [home, status, summary, signals, counts] = await Promise.all([
+  const [home, status, summary, signals, counts, funnel] = await Promise.all([
     getHomeOverview(),
     getEngineStatus(),
     getLast24hSummary(),
     // Same query (and cached result) as the Live page.
     getSignals(200),
-    getTierCounts(),
+    getTraderCounts(),
+    getLastFunnel(),
   ]);
   const recent = groupSignals(signals.map((r) => ({ ...r.signal, row: r }))).slice(0, 6);
 
@@ -88,7 +98,7 @@ async function HomeContent() {
         <div className="space-y-4">
           <EngineSummary status={status} />
           <Last24h summary={summary} />
-          <TraderPool counts={counts} />
+          <TraderPool counts={counts} funnel={funnel} />
         </div>
       </div>
     </div>
@@ -200,7 +210,7 @@ function Followed({ home }: { home: HomeOverview }) {
                     {t.open} open position{t.open === 1 ? "" : "s"}
                   </p>
                 </div>
-                {t.tier && <TierBadge tier={t.tier} />}
+                {t.qualified === false && <StatusBadge qualified={false} failing={0} />}
                 <span className="w-24 shrink-0 text-right text-sm font-medium tabular-nums">
                   <Signed value={t.pnl}>{usd(t.pnl, { sign: true })}</Signed>
                 </span>
@@ -271,29 +281,41 @@ function Last24h({ summary }: { summary: Awaited<ReturnType<typeof getLast24hSum
   );
 }
 
-function TraderPool({ counts }: { counts: Awaited<ReturnType<typeof getTierCounts>> }) {
-  const tiers = (["proven", "elite", "verified", "candidate"] as const).map((t) => ({
-    tier: t,
-    n: counts.tiers[t] ?? 0,
-  }));
+function TraderPool({
+  counts,
+  funnel,
+}: {
+  counts: Awaited<ReturnType<typeof getTraderCounts>>;
+  funnel: Awaited<ReturnType<typeof getLastFunnel>>;
+}) {
   return (
     <Card className="gap-3 py-4">
       <CardHeader className="px-4 sm:px-6">
         <CardTitle className="flex items-center gap-2 text-base">
-          <Users className="size-4" aria-hidden /> Trader pool
+          <Users className="size-4" aria-hidden /> Traders
         </CardTitle>
-        <SeeAll href="/traders">Traders</SeeAll>
+        <SeeAll href="/traders">Discover</SeeAll>
       </CardHeader>
       <CardContent className="space-y-2 px-4 text-sm sm:px-6">
         <ul className="space-y-1.5">
-          {tiers.map(({ tier, n }) => (
-            <li key={tier} className="flex items-center justify-between gap-2">
-              <TierBadge tier={tier} />
-              <span className="tabular-nums">{n}</span>
-            </li>
-          ))}
+          <li className="flex items-center justify-between gap-2">
+            <Link href="/traders?tab=discover" className="hover:underline">
+              In Discover
+            </Link>
+            <span className="tabular-nums">{counts.discover}</span>
+          </li>
+          <li className="flex items-center justify-between gap-2">
+            <Link href="/traders?tab=following" className="hover:underline">
+              Following
+            </Link>
+            <span className="tabular-nums">{counts.following}</span>
+          </li>
         </ul>
-        <p className="text-muted-foreground text-xs">{counts.all} traders analysed in all</p>
+        <p className="text-muted-foreground text-xs">
+          {funnel
+            ? `Last screening ${timeAgo(funnel.at)}: ${funnelLine(funnel.funnel)}`
+            : "Not screened yet"}
+        </p>
       </CardContent>
     </Card>
   );

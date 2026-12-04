@@ -1,16 +1,19 @@
 /**
- * Discovery: build a candidate pool from (1) Polymarket leaderboards and (2) the largest
- * holders of the most active markets (traders who never top a leaderboard), then drop
- * wallets that can't qualify using one cheap /v2/user-stats call each.
+ * Discovery: build a candidate pool from (1) the week and month Polymarket leaderboards and
+ * (2) the largest holders of the most active markets (traders who never top a leaderboard),
+ * then drop wallets that can't qualify using one cheap /v2/user-stats call each.
+ *
+ * Blocked wallets and wallets still in their failed-screening cooldown are skipped before
+ * any call. Nothing is stored for a wallet here: screening stores the ones it checks.
  *
  * Leaderboards rank by total dollars won, which favours whales and one big win. So the
  * kept candidates are ordered by a quality score instead: profit per dollar traded, and
- * appearing across several time windows (consistency), not by raw leaderboard rank.
+ * appearing in both time windows and several categories.
  */
-import { sql } from "drizzle-orm";
+import { and, gte, isNotNull } from "drizzle-orm";
 
 import type { Db } from "@/lib/db/client";
-import { hiddenTraders, leaderboardSnapshots, traders } from "@/lib/db/schema";
+import { leaderboardSnapshots, traders } from "@/lib/db/schema";
 import {
   getHolders,
   getLeaderboard,
@@ -21,12 +24,13 @@ import {
 import { getTopMarkets } from "@/lib/polymarket/gamma";
 import type { ScoringConfig } from "@/lib/scoring/config";
 
+import { blockedSet } from "./lifecycle";
 import { chunk, mapPool, toDate } from "./util";
 
 export interface DiscoverOptions {
   /** Top-N wallets taken from each leaderboard. */
   perBoard: number;
-  /** Cap on candidates kept after pre-filtering (highest discovery score first). */
+  /** New wallets screened a day (highest discovery score first). */
   maxCandidates: number;
   timePeriods: TimePeriod[];
   categories: LeaderboardCategory[];
@@ -37,11 +41,11 @@ export interface DiscoverOptions {
 
 export const DEFAULT_DISCOVER: DiscoverOptions = {
   perBoard: 300,
-  // Daily full checks (re-checks + new wallets). 210 = 120 re-checks + 90 new (owner,
-  // 2026-11-09, after production storage was freed: 404 → 84 MB); Candidates' and rejected
-  // wallets' positions are pruned after scoring.
-  maxCandidates: 210,
-  timePeriods: ["week", "month", "all"],
+  // New wallets screened a day. Stage 1 costs one API call each, so this can be large;
+  // only Stage 1 survivors get a full history download.
+  maxCandidates: 400,
+  // No "all": the all-time boards mostly add dormant whales (owner rework, 2026-12-03).
+  timePeriods: ["week", "month"],
   categories: ["overall", "politics", "sports", "crypto", "economics", "tech", "culture"],
   holderMarkets: 40,
   holdersPerMarket: 25,
@@ -64,9 +68,9 @@ interface Candidate {
 }
 
 /**
- * Order candidates by quality rather than size (higher = backfill first):
- * up to 3 points for appearing in every time window, up to 1 for breadth across
- * categories, and up to 3 for profit per dollar traded (30%+ earns the maximum).
+ * Order candidates by quality rather than size (higher = screened first): up to 2 points
+ * for appearing in both time windows, up to 1 for breadth across categories, and up to 3
+ * for profit per dollar traded (30%+ earns the maximum).
  */
 export function discoveryScore(c: {
   periods: number;
@@ -74,7 +78,7 @@ export function discoveryScore(c: {
   efficiency: number;
 }): number {
   return (
-    Math.min(c.periods, 3) +
+    Math.min(c.periods, 2) +
     0.25 * Math.min(c.categories, 4) +
     Math.min(3, Math.max(0, c.efficiency / 0.1))
   );
@@ -93,18 +97,22 @@ const newCandidate = (wallet: string): Candidate => ({
   categories: new Set(),
 });
 
+/** A discovered wallet's profile, stored by screening if the wallet is checked. */
+export type DiscoveredProfile = typeof traders.$inferInsert;
+
 export async function discoverCandidates(
   db: Db,
   cfg: ScoringConfig,
   opts: DiscoverOptions,
   log: (m: string) => void,
+  now = new Date(),
 ): Promise<{
-  /** Top `maxCandidates` by quality (the standalone `discover` command). */
-  wallets: string[];
   /** Every qualified wallet, best first: the daily rotation picks from this. */
   ranked: string[];
+  profiles: Map<string, DiscoveredProfile>;
   boards: number;
   seen: number;
+  skipped: number;
   kept: number;
   fromHolders: number;
 }> {
@@ -182,14 +190,29 @@ export async function discoverCandidates(
 
   for (const part of chunk(snapshots, 1000)) await db.insert(leaderboardSnapshots).values(part);
 
-  // Traders the admin hid can't be copied: don't spend a candidate slot on them. (They stay
-  // in the leaderboard snapshots above, which record the board as it was.)
-  const hidden = new Set(
-    (await db.select({ w: hiddenTraders.wallet }).from(hiddenTraders)).map((r) => r.w),
+  // Blocked wallets never come back; wallets that failed screening wait out their cooldown.
+  // Both are skipped before the user-stats call (owner rework, 2026-12-03).
+  const blocked = await blockedSet(db);
+  const cooling = new Set(
+    (
+      await db
+        .select({ w: traders.wallet })
+        .from(traders)
+        .where(
+          and(
+            isNotNull(traders.lastCheckedAt),
+            gte(traders.lastCheckedAt, new Date(now.getTime() - cfg.failCooldownDays * 86_400_000)),
+          ),
+        )
+    ).map((r) => r.w),
   );
+  const candidates = [...pool.values()].filter(
+    (c) => !blocked.has(c.wallet) && !cooling.has(c.wallet),
+  );
+  const skipped = pool.size - candidates.length;
+  log(`skipped ${skipped} blocked or recently screened wallets`);
 
   // Pre-filter with lifetime stats.
-  const candidates = [...pool.values()].filter((c) => !hidden.has(c.wallet));
   let statsFailed = 0;
   const stats = await mapPool(candidates, 6, (c) =>
     getUserStats(c.wallet).catch(() => {
@@ -201,7 +224,7 @@ export async function discoverCandidates(
   if (candidates.length > 0 && statsFailed === candidates.length) {
     throw new Error(`user-stats failed for all ${candidates.length} candidates`);
   }
-  const now = Date.now() / 1000;
+  const nowSec = now.getTime() / 1000;
 
   const kept: Array<{ c: Candidate; score: number }> = [];
   const rows: (typeof traders.$inferInsert)[] = [];
@@ -211,8 +234,8 @@ export async function discoverCandidates(
     const tradeCount = s?.all_time_pnl?.trade_count ?? null;
     const joinDate = s?.join_date ?? null;
     if (!s) return;
-    const days = joinDate ? Math.max(1, (now - joinDate) / 86_400) : null;
-    const tooFewMarkets = s.trades < cfg.minResolved;
+    const days = joinDate ? Math.max(1, (nowSec - joinDate) / 86_400) : null;
+    const tooFewMarkets = s.trades < cfg.minMarketsTraded;
     const isBot = tradeCount !== null && days !== null && tradeCount / days > cfg.maxTradesPerDay;
     const realized = s.all_time_pnl?.realized_pnl ?? 0;
     const volume = s.all_time_pnl?.volume_usdc ?? 0;
@@ -244,31 +267,16 @@ export async function discoverCandidates(
   kept.sort((a, b) => b.score - a.score);
   log(`dropped ${losers} lifetime-losing wallets`);
 
-  for (const part of chunk(rows, 500)) {
-    await db
-      .insert(traders)
-      .values(part)
-      .onConflictDoUpdate({
-        target: traders.wallet,
-        set: {
-          name: sql`excluded.name`,
-          profileImage: sql`excluded.profile_image`,
-          xUsername: sql`excluded.x_username`,
-          verifiedBadge: sql`excluded.verified_badge`,
-          tradeCount: sql`excluded.trade_count`,
-          marketsTraded: sql`excluded.markets_traded`,
-          joinedAt: sql`excluded.joined_at`,
-          bestRank: sql`excluded.best_rank`,
-          leaderboardCategory: sql`coalesce(excluded.leaderboard_category, ${traders.leaderboardCategory})`,
-          updatedAt: new Date(),
-        },
-      });
-  }
-
-  const wallets = kept.slice(0, opts.maxCandidates).map((k) => k.c.wallet);
-  log(
-    `pre-filter kept ${kept.length}/${candidates.length}; using top ${wallets.length} by quality`,
-  );
+  const profiles = new Map(rows.map((r) => [r.wallet, r]));
   const ranked = kept.map((k) => k.c.wallet);
-  return { wallets, ranked, boards, seen: pool.size, kept: wallets.length, fromHolders };
+  log(`pre-filter kept ${kept.length}/${candidates.length}`);
+  return {
+    ranked,
+    profiles,
+    boards,
+    seen: pool.size,
+    skipped,
+    kept: kept.length,
+    fromHolders,
+  };
 }

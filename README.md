@@ -5,71 +5,49 @@ with fake money first to prove it works.
 
 - **Signals:** Polymarket's public data. Every wallet's trades and P&L are visible there.
   Kalshi hides who made each trade, so Kalshi traders can't be followed.
-- **Phase 1 (this repo):** discover → verify → backtest → paper-trade → dashboards.
+- **Phase 1 (this repo):** discover → screen → paper-trade → dashboards.
 - **Phase 2 (later):** real orders on US-legal venues (Kalshi or Polymarket US), only after
   the paper results hold up.
 
 > Paper trading only. Nothing here guarantees profit. Copy delay, leaders exiting, and price
 > differences between venues all eat into returns.
 
-## How traders get verified
+## How traders are found
 
-The daily job pulls Polymarket's leaderboards (week / month / all-time × categories). It
-downloads each candidate's full position history and runs 19 checks (3 of them on bets placed
-after the trader was first picked):
+The app looks for one kind of trader: **consistently profitable, and trading every few
+days**, so there is something to copy. The daily job pulls Polymarket's week and month
+leaderboards (every category) plus the biggest holders of today's busiest markets, drops
+lifetime losers, bots and wallets with under 30 markets, and screens the rest in stages.
+Each stage is cheap compared with the next, so the expensive work only sees survivors:
 
-| Question            | Check                                                                                                                                                                                                                                                                                                                                                 |
-| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Real skill or luck? | Wins vs. the win rate their entry prices implied, tested only on bets placed **after** the trader was picked (or re-picked after a rejection), each event counted once. The test is sequential: it stays valid however often a trader is re-checked, and it's corrected for testing hundreds of traders at once (e-BH, pooled over the last 30 days). |
-| One-hit wonder?     | Biggest single win ≤ 25% of all profits, top 3 ≤ 50%                                                                                                                                                                                                                                                                                                  |
-| Consistent?         | ≥ 60% profitable months, profit ≥ 2× worst drawdown, ≥ 50 markets across ≥ 25 events                                                                                                                                                                                                                                                                  |
-| Copyable?           | Still profitable when copied late (2 minutes by default) with slippage, dollar-weighted (rejected outright if copying clearly loses money); not a bot or market maker; holds long enough                                                                                                                                                              |
-| Still good?         | Profitable in the last 60 days, traded in the last 14 days                                                                                                                                                                                                                                                                                            |
+| Stage          | Data                          | Checks (**hard** = must pass)                                                                                                                                                                                                                                        |
+| -------------- | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1. Pace        | one daily-P&L call            | **traded in the last 7 days** (ideally 5); active 3 of the last 4 weeks and 8 of the last 30 days; **profitable over 30 days**; profitable over 90 days; green in ≥ 60% of active weeks; profit ≥ 1.5× worst drawdown                                                |
+| 2. The bets    | full position history (90 d)  | ≥ 30 settled bets on 15 events; ROI (shrunk toward 0 for small samples) ≥ 3%; beats the odds it paid (z ≥ 1); **biggest market ≤ 30% of profit**, top 3 ≤ 60%; **not a bot**, **not a market maker**, **holds ≥ 2 h**; ≥ 8 copyable bets in 30 days, mostly copyable |
+| 3. Copy replay | recent trades + price history | **makes money when copied 2 minutes late** with slippage and taker fees; **doesn't clearly lose** (copy return + 2 standard errors ≥ 0)                                                                                                                              |
 
-Tiers, best first:
+A trader qualifies with every hard check passed and at most **one** soft check missed (the
+leeway). The 0–100 score only ranks qualified traders: copy return 30, weekly consistency
+25, pace 15, edge 15, recovery 10, diversification 5. Every threshold is in **Settings →
+Screening**; each trader's page shows every check, grouped by stage.
 
-| Tier          | Means                                                                                                                                                                                                                                                                    |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Proven**    | Verified or Elite, **and** copying them has paid since they were verified: their bets since then, replayed like the copy check (2 minutes late, slippage, fees), cover ≥ 30 days and ≥ 50 copied bets with a cautious copy return above 0 (same 90% confidence setting). |
-| **Elite**     | Passes everything with a score ≥ 70.                                                                                                                                                                                                                                     |
-| **Verified**  | Passes everything.                                                                                                                                                                                                                                                       |
-| **Candidate** | Newly picked and passes everything else while evidence on their new bets builds; rejected once those bets show an edge below 5 points, or after 180 days without proof.                                                                                                  |
-| **Watchlist** | Near misses: up to 3 failed checks (only 1 while a Candidate's skill is still being tested — that limit keeps the re-check list short, it isn't a statistical test).                                                                                                     |
-| **Rejected**  | Everyone else.                                                                                                                                                                                                                                                           |
+**What happens next:**
 
-Proven is the only tier judged on what happened **after** a trader was verified, so it's the
-one that says the selection itself worked. The record starts at the first check that finds
-them Verified; a dip to the Watchlist doesn't reset it (the bad stretch stays in), and it
-restarts only when a rejected trader is picked again. A Proven trader who falls below any
-of it drops back to Elite/Verified (or lower, if a check fails). Existing Verified/Elite
-traders start their record at the first scoring run after this tier was added.
+- Qualified traders appear in **Discover** for 7 days. Follow them, or they are removed:
+  all their data is deleted and the wallet is never fetched again.
+- **No** removes a trader immediately, the same way (and sells any copies of them).
+- Pausing a follow starts a 7-day clock; then the trader is removed the same way, once no
+  copy of theirs is still open. Resuming stops the clock.
+- Followed and Discover traders are re-measured daily. One who now fails a check shows ⚠ on
+  it but is never removed for that: you decide.
+- A wallet that fails screening has its downloaded history deleted and is skipped for 14
+  days, then may be screened again. It's never shown.
+- Auto-removal starts in **report-only** mode (the daily log lists who would go). Switch it
+  on in Settings → Screening once the list looks right.
 
-Each trader's page shows every check, why it passed or failed, and their Proven record. All
-thresholds can be changed in **Settings**. The Traders page has a tab per tier (with counts
-and a short explanation on hover), then Following, Everyone and Hidden.
-
-The **backtest** asks: "does picking traders this way make money when you copy them,
-compared with simply copying last month's top earners?" Only one kind of evidence answers it:
-**picks saved at the time and followed forward**. On each month's first daily run the
-strategy's top Proven/Elite/Verified traders and the month leaderboard's top earners (bots
-left out) are saved. Their copies are then rebuilt from their own activity, from the moment
-they were picked, with the engine's filters, slippage and Polymarket's taker fee. The current
-month is shown as it goes ("November so far", provisional: open bets at today's prices) and
-becomes final when it ends. Remaining limits: pick-months cut short by the 6,000-row cap are
-left out (and counted), held shares are valued once at rebuild time, each bet is booked in
-the month it was opened, and the copy delay is modelled as slippage.
-
-The page's **verdict** uses saved-pick months only. Under 3 finished months it says "too
-early" (months swing a lot); after that it gives the average monthly gap between the
-strategy and the baseline with a 90% range, and calls a result only when that range leaves
-out zero. Months with fewer than 3 picked traders are flagged: they mostly show one trader's
-luck.
-
-Past months are also **re-derived** as a hindsight simulation, shown below for context and
-never used in the verdict. Its picks come from the traders whose history is stored today, and
-pruning keeps mostly those who pass the checks today, so it leans on hindsight. On local data
-the same 6 months gave the strategy +593% over all 63 stored traders but +215% over the 33
-that pass today (the baseline −6.7% vs +66.5%): the pool alone decides the answer.
+The Traders page has two tabs, **Discover** and **Following**, with sorting (score, copy
+return, activity, consistency, expiring soonest) and a pace filter. The last run's funnel
+("400 screened → 31 active & consistent → 9 clean → 4 copyable") shows where wallets drop out.
 
 ## How copying works (paper)
 
@@ -93,7 +71,7 @@ Copying fast comes first. The server runs the engine itself (`src/instrumentatio
 46% of markets closed over an hour before it, and some still trade after it), so it is not used.
 Buys into a sports game stop once the game has started (`gameStartTime`): in-play copies returned
 less than pre-game ones. Combo bets (one bet on several markets) can't be copied and are skipped.
-The same rules apply to the traders' copy check and the backtest.
+The same rules apply to the traders' copy replay.
 
 `/api/cron/tick` (cron-job.org, every minute) keeps the free instance awake and runs a tick
 itself if the loop ever stalls. Set `ENGINE_LOOP=off` to rely on cron alone.
@@ -112,7 +90,7 @@ and wrong passwords are rate-limited.
 ## Architecture (all free)
 
 ```
-GitHub Actions (daily)  ──► discover → backfill → score → backtest ──► Supabase Postgres
+GitHub Actions (daily)  ──► purge → discover → screen → cleanup ──► Supabase Postgres
 cron-job.org (1/min)    ──► Render free web service: Next.js dashboards + /api/cron/tick ──┘
 ```
 
@@ -126,7 +104,7 @@ Requires Node 22+.
 ```bash
 npm install
 npm run db:migrate                       # creates the local database in .data/
-npm run job -- daily --limit 25          # find + score 25 traders (~4 min)
+npm run job -- daily --limit 25          # find + screen 25 new wallets
 npm run dev                              # http://localhost:3000
 ```
 
@@ -135,7 +113,7 @@ Other commands:
 ```bash
 npm run job -- follow 0xWALLET           # paper-copy a trader
 npm run job -- tick                      # run one copy-engine tick by hand
-npm run job -- backtest --months 6 --top 10
+npm run job -- screen --dry              # dry run on a scratch copy: who would qualify
 npm run check                            # typecheck + lint + format + tests
 npm run smoke:polymarket                 # live API sanity check
 ```
@@ -173,13 +151,12 @@ npm run smoke:polymarket                 # live API sanity check
 
 - Render free: 750 hours per month covers one always-on service. The instance may restart at
   any time; nothing is lost because all state lives in Supabase.
-- Supabase free: 500 MB. The daily job caps full checks at 210 a day and prunes rejected traders to
-  stay well under that. It pauses only after 7 days with no activity, which the 1-minute
+- Supabase free: 500 MB. Only Stage 1 survivors get a history download, failed wallets'
+  history is deleted, and removed traders' data with it, which keeps it well under that. It pauses only after 7 days with no activity, which the 1-minute
   tick prevents.
 - **Start over** (Settings → Database storage, admin only): empties every data table at once
-  (traders, scores, positions, follows, paper trades, signals, backtests, saved monthly
-  picks, markets, job history), frees the space immediately, and resets the paper account to
-  its starting balance. Settings are kept. It asks you to type "delete everything", runs
+  (traders, scores, positions, follows, paper trades, signals, markets, job history), frees the space immediately, and resets the paper account to
+  its starting balance. Settings and the list of removed traders are kept. It asks you to type "delete everything", runs
   under the engine's lock, and refuses while a daily job is running. There is no undo.
 - GitHub Actions: a private repo gets 2,000 free minutes per month; the daily job uses about
   15–30. Scheduled workflows in _public_ repos switch off after 60 days without commits.
@@ -188,8 +165,8 @@ npm run smoke:polymarket                 # live API sanity check
 
 ```
 src/lib/polymarket/   API clients (Data API v2, Gamma, CLOB), validated with Zod
-src/lib/scoring/      metrics, checks, composite score, walk-forward backtest (pure)
-src/lib/jobs/         discover, backfill, score, backtest jobs (DB + API)
+src/lib/scoring/      metrics, staged checks, ranking score (pure)
+src/lib/jobs/         discover, rotation, screening, lifecycle (purge), daily (DB + API)
 src/lib/copy/         copy engine: decisions, sizing, fill simulator, account, tick
 src/app/              pages + /api/cron/tick + /api/health + server actions
 drizzle/              SQL migrations (npm run db:generate after editing schema.ts)

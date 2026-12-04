@@ -21,12 +21,11 @@ import {
   type ScoringConfig,
 } from "@/lib/scoring/config";
 import { computeMetrics, type TraderMetrics } from "@/lib/scoring/metrics";
-import { buildChecks, scoreTrader } from "@/lib/scoring/score";
-import { eBenjaminiHochbergThreshold } from "@/lib/scoring/stats";
+import { buildChecks, verdict } from "@/lib/scoring/score";
 import { getRiskConfig, writeSetting } from "@/lib/settings";
 
 import { createTestDb } from "./helpers/db";
-import { DAY, inputAt, skilledTrader } from "./helpers/skillPipeline";
+import { steadyGrinder } from "./fixtures/traders";
 
 // The runner would open Polymarket's WebSocket; only whether it was asked to matters here.
 vi.mock("@/lib/copy/stream", () => ({
@@ -355,14 +354,11 @@ describe("engine-level risk settings", () => {
 // ---------------------------------------------------------------------------------------
 // Verification rules: each one changes a trader's metrics or a check's verdict.
 
-const day0 = 1_790_000_000;
-const sim = skilledTrader("0xsweep", 0.08, 6.4, day0, 180, 1);
-const input = inputAt(sim, day0 + 120 * DAY, day0);
-const CTX = { eThreshold: 1, candidates: 1 };
+const input = steadyGrinder();
 type Adjust = (m: TraderMetrics) => TraderMetrics;
 const view = (cfg: ScoringConfig, adjust: Adjust = (m) => m) => {
   const m = adjust(computeMetrics(input, cfg));
-  return { m, checks: new Map(buildChecks(m, cfg, CTX).map((c) => [c.code, c])) };
+  return { m, checks: new Map(buildChecks(m, cfg).map((c) => [c.code, c])) };
 };
 const base = view(DEFAULT_SCORING_CONFIG);
 
@@ -373,123 +369,70 @@ function flip(ok: boolean, value: number, atLeast: boolean, int = false): number
   return int ? (up ? Math.floor(value) + 1 : Math.ceil(value) - 1) : value + (up ? eps : -eps);
 }
 
-type CheckCase = [
-  keyof ScoringConfig,
-  string,
-  (m: TraderMetrics) => number,
-  boolean,
-  boolean?,
-  Adjust?,
-];
+/** [setting, check code, "at least" rule?, whole number?, move the fixture off a bound] */
+type CheckCase = [keyof ScoringConfig, string, boolean, boolean?, Adjust?];
 const checkCases: CheckCase[] = [
-  ["minResolved", "sample", (m) => m.nResolved, true, true],
-  ["minEvents", "events", (m) => m.nEvents, true, true],
-  ["minRoiShrunk", "roi", (m) => m.roiShrunk!, true],
-  ["maxTopMarketShare", "top_market", (m) => m.topMarketShare!, false],
-  ["maxTop3Share", "top3_markets", (m) => m.top3Share!, false],
-  ["minMonths", "months", (m) => m.months, true, true],
-  // The fixture sits on the bound (100% / 0 / 0 days): move it inside so both sides exist.
-  [
-    "minProfitableMonthsPct",
-    "profitable_months",
-    (m) => m.profitableMonthsPct!,
-    true,
-    false,
-    (m) => ({ ...m, profitableMonthsPct: 0.7 }),
-  ],
-  ["minRecoveryFactor", "recovery", (m) => m.recoveryFactor!, true],
-  ["maxTradesPerDay", "bot_activity", (m) => m.tradesPerDay!, false],
-  [
-    "maxBothSidesRatio",
-    "both_sides",
-    (m) => m.bothSidesRatio!,
-    false,
-    false,
-    (m) => ({ ...m, bothSidesRatio: 0.2 }),
-  ],
-  ["minMedianHoldHours", "hold_time", (m) => m.medianHoldHours!, true],
-  ["minCopyAdjRoi", "copy_roi", (m) => m.copyAdjRoi!, true],
-  ["minOosRoi", "recent", (m) => m.oosRoi!, true],
-  [
-    "maxDaysSinceTrade",
-    "active",
-    (m) => m.daysSinceTrade!,
-    false,
-    true,
-    (m) => ({ ...m, daysSinceTrade: 5 }),
-  ],
-  // Proven skill keeps a Candidate past the deadline by design; judge an unproven one.
-  [
-    "maxCandidateDays",
-    "candidate_age",
-    (m) => m.holdoutDays!,
-    false,
-    true,
-    (m) => ({ ...m, eSkill: 0 }),
-  ],
+  // Stage 1: pace and consistency
+  ["hardMaxDaysSinceTrade", "last_trade_hard", false, false, (m) => ({ ...m, daysSinceTrade: 6 })],
+  ["maxDaysSinceTrade", "last_trade", false],
+  ["minActiveWeeks4", "active_weeks", true, true, (m) => ({ ...m, activeWeeks4: 3 })],
+  ["minActiveDays30", "active_days", true, true],
+  ["minProfitableWeeksPct", "weekly", true, false, (m) => ({ ...m, profitableWeeksPct: 0.7 })],
+  ["minRecoveryFactor", "recovery", true, false, (m) => ({ ...m, recoveryWindow: 3 })],
+  // Stage 2: the bets
+  ["minResolved", "sample", true, true],
+  ["minRoiShrunk", "roi", true],
+  ["minZSkill", "edge", true],
+  ["maxTopMarketShare", "top_market", false],
+  ["maxTop3Share", "top3_markets", false],
+  ["maxTradesPerDay", "bot_activity", false, true],
+  ["maxBothSidesRatio", "both_sides", false, false, (m) => ({ ...m, bothSidesRatio: 0.2 })],
+  ["minMedianHoldHours", "hold_time", true],
+  ["minCopyableBuys30d", "copyable_count", true, true],
+  ["minCopyableShare", "copyable_share", true, false, (m) => ({ ...m, copyableShare30d: 0.7 })],
 ];
 
-describe("every verification rule changes a verdict or a measurement", () => {
-  it.each(checkCases)("%s flips the %s check", (key, code, value, atLeast, int, adjust) => {
+describe("every screening rule changes a verdict or a measurement", () => {
+  it.each(checkCases)("%s flips the %s check", (key, code, atLeast, int, adjust) => {
     const before = view(DEFAULT_SCORING_CONFIG, adjust);
-    const v = value(before.m);
+    const check = before.checks.get(code)!;
+    const v = Number(check.value);
     expect(Number.isFinite(v)).toBe(true);
-    const ok = before.checks.get(code)!.ok;
     const changed = ScoringConfigSchema.parse({
       ...DEFAULT_SCORING_CONFIG,
-      [key]: flip(ok, v, atLeast, int),
+      [key]: flip(check.ok, v, atLeast, int),
     });
-    expect(view(changed, adjust).checks.get(code)!.ok).toBe(!ok);
+    expect(view(changed, adjust).checks.get(code)!.ok).toBe(!check.ok);
+  });
+
+  it("minEvents is part of the sample check", () => {
+    const cfg = ScoringConfigSchema.parse({
+      ...DEFAULT_SCORING_CONFIG,
+      minEvents: base.m.nEvents + 1,
+    });
+    expect(base.checks.get("sample")!.ok).toBe(true);
+    expect(view(cfg).checks.get("sample")!.ok).toBe(false);
   });
 
   type MetricCase = [keyof ScoringConfig, number, (m: TraderMetrics) => unknown];
   it.each<MetricCase>([
     ["roiShrinkK", 300, (m) => m.roiShrunk],
-    ["minEntryPrice", 0.3, (m) => m.zSkill],
-    ["maxEntryPrice", 0.7, (m) => m.zSkill],
-    ["minEdge", 0.12, (m) => m.eNoEdge],
-    ["oosDays", 20, (m) => m.oosRoi],
-    ["copyRoiZ", 0, (m) => m.copyAdjRoi],
+    ["minEntryPrice", 0.5, (m) => m.zSkill],
+    ["maxEntryPrice", 0.5, (m) => m.zSkill],
+    ["windowDays", 30, (m) => m.nResolved],
     ["copyLossZ", 0, (m) => m.copyRoiUpper],
-    ["minCopyReplays", 100_000, (m) => m.copyAdjRoi],
+    ["minCopyReplays", 100_000, (m) => m.copyRoi],
   ])("%s → %j changes the trader's numbers", (key, changed, read) => {
     const after = view(ScoringConfigSchema.parse({ ...DEFAULT_SCORING_CONFIG, [key]: changed }));
     expect(read(after.m)).not.toEqual(read(base.m));
   });
 
-  it("fdrQ moves the bar every trader's skill evidence must clear", () => {
-    const pool = [base.m.eSkill, 40, 30, 25, 12, 8, 3, 1, 1, 1];
-    expect(eBenjaminiHochbergThreshold(pool, 0.2)).not.toBe(
-      eBenjaminiHochbergThreshold(pool, DEFAULT_SCORING_CONFIG.fdrQ),
-    );
-  });
-
-  it("eliteScore splits Verified from Elite", () => {
-    const pass = Object.fromEntries([...base.checks].map(([k]) => [k, true]));
-    expect(Object.keys(pass).length).toBeGreaterThan(0);
-    // Every check passing (skill proven, nothing else failed):
-    const m: TraderMetrics = {
-      ...base.m,
-      nHoldout: null,
-      eSkill: 1e9,
-      topMarketShare: 0,
-      top3Share: 0,
-      profitableMonthsPct: 1,
-      recoveryFactor: 99,
-      tradesPerDay: 1,
-      bothSidesRatio: 0,
-      medianHoldHours: 99,
-      copyAdjRoi: 0.5,
-      copyRoiUpper: 0.5,
-      oosRoi: 0.5,
-      daysSinceTrade: 0,
-      roiShrunk: 0.5,
-    };
-    const r = scoreTrader(m, DEFAULT_SCORING_CONFIG, CTX);
-    expect(r.checks.filter((c) => !c.ok)).toEqual([]);
-    const elite = { ...DEFAULT_SCORING_CONFIG, eliteScore: Math.floor(r.score) };
-    const verified = { ...DEFAULT_SCORING_CONFIG, eliteScore: Math.floor(r.score) + 1 };
-    expect(scoreTrader(m, elite, CTX).tier).toBe("elite");
-    expect(scoreTrader(m, verified, CTX).tier).toBe("verified");
+  it("maxSoftMisses is the leeway: one soft miss qualifies at 1, not at 0", () => {
+    const miss = view(DEFAULT_SCORING_CONFIG, (m) => ({ ...m, daysSinceTrade: 6 }));
+    const checks = [...miss.checks.values()];
+    expect(checks.filter((c) => !c.ok).map((c) => c.code)).toEqual(["last_trade"]);
+    expect(verdict(checks, DEFAULT_SCORING_CONFIG).qualified).toBe(true);
+    const strict = { ...DEFAULT_SCORING_CONFIG, maxSoftMisses: 0 };
+    expect(verdict(checks, strict).qualified).toBe(false);
   });
 });

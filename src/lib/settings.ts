@@ -89,8 +89,11 @@ export async function writeSettingIfUnchanged<S extends z.ZodType>(
   });
 }
 
+/** The screening thresholds' settings key ("scoring" held the old tier rules). */
+export const SCORING_KEY = "screening";
+
 export function getScoringConfig(db: Db): Promise<ScoringConfig> {
-  return readSetting(db, "scoring", ScoringConfigSchema);
+  return readSetting(db, SCORING_KEY, ScoringConfigSchema);
 }
 
 export function getRiskConfig(db: Db): Promise<RiskConfig> {

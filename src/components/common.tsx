@@ -1,9 +1,8 @@
 /** Small presentational building blocks shared by every page. */
 import { cn } from "cn";
-import { BadgeCheck, CircleSlash, Crown, Eye, Hourglass, Trophy } from "lucide-react";
+import { BadgeCheck, Hourglass, TriangleAlert } from "lucide-react";
 
 import { Card, CardContent } from "@/components/ui/card";
-import type { ScoreTier } from "@/lib/db/schema";
 
 export function PageHeader({
   title,
@@ -27,26 +26,44 @@ export function PageHeader({
   );
 }
 
-const TIER_META: Record<ScoreTier, { label: string; icon: typeof Crown; className: string }> = {
-  proven: { label: "Proven", icon: Trophy, className: "bg-primary text-primary-foreground" },
-  elite: { label: "Elite", icon: Crown, className: "bg-primary/10 text-primary" },
-  verified: { label: "Verified", icon: BadgeCheck, className: "bg-yes/10 text-yes" },
-  candidate: { label: "Candidate", icon: Hourglass, className: "bg-muted text-foreground" },
-  watchlist: { label: "Watchlist", icon: Eye, className: "bg-muted text-muted-foreground" },
-  rejected: { label: "Rejected", icon: CircleSlash, className: "bg-no/10 text-no" },
-};
-
-export function TierBadge({ tier }: { tier: ScoreTier }) {
-  const { label, icon: Icon, className } = TIER_META[tier];
+/**
+ * Where a trader stands now: qualified (passes the hard checks, within the soft-miss
+ * leeway), failing some checks, or not screened yet.
+ */
+export function StatusBadge({
+  qualified,
+  failing = 0,
+}: {
+  qualified: boolean | null | undefined;
+  failing?: number;
+}) {
+  const meta =
+    qualified === null || qualified === undefined
+      ? { label: "Not checked yet", icon: Hourglass, className: "bg-muted text-muted-foreground" }
+      : qualified
+        ? {
+            label: failing > 0 ? `Qualified · ${failing} soft miss` : "Qualified",
+            icon: BadgeCheck,
+            className: "bg-yes/10 text-yes",
+          }
+        : {
+            label:
+              failing > 0
+                ? `Failing ${failing} check${failing === 1 ? "" : "s"}`
+                : "Failing checks",
+            icon: TriangleAlert,
+            className: "bg-no/10 text-no",
+          };
+  const Icon = meta.icon;
   return (
     <span
       className={cn(
         "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-semibold",
-        className,
+        meta.className,
       )}
     >
       <Icon className="size-3.5" aria-hidden />
-      {label}
+      {meta.label}
     </span>
   );
 }
@@ -94,7 +111,7 @@ export function EmptyState({
 }: {
   title: string;
   children?: React.ReactNode;
-  icon?: typeof Crown;
+  icon?: typeof BadgeCheck;
 }) {
   return (
     <div className="bg-card flex flex-col items-center rounded-xl border border-dashed px-6 py-12 text-center">

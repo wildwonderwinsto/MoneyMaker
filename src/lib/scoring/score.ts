@@ -1,256 +1,263 @@
 /**
- * Turns metrics into pass/fail checks, a 0–100 composite score and a tier.
- * Every check carries a plain-English label so the UI can explain each decision.
+ * Turns metrics into pass/fail checks, a verdict and a 0–100 ranking score (owner rework,
+ * 2026-12-03). Every check carries a plain-English label so the UI can explain it.
+ *
+ * Qualified = every hard check passes and at most `maxSoftMisses` soft checks miss.
+ * The score only ranks; it never decides who qualifies.
  */
-import type { ScoreCheck, ScoreTier } from "@/lib/db/schema";
-
+import type { ScoreCheck } from "@/lib/db/schema";
 import { usd } from "@/lib/format";
 
 import { MAX_REDEEM_MERGE_SHARE, type ScoringConfig } from "./config";
-import { NO_EDGE_EVIDENCE, type TraderMetrics } from "./metrics";
-import { clamp, normalCdf } from "./stats";
+import type { TraderMetrics } from "./metrics";
+import { clamp } from "./stats";
 
-export interface ScoreContext {
-  /**
-   * e-BH bar on the sequential skill evidence across everyone tested (pooled over the
-   * last 30 days in the daily job); Infinity = nobody passes.
-   */
-  eThreshold: number;
-  /** Number of traders tested (shown in the label). */
-  candidates: number;
-}
-
-export interface ScoreResult {
-  tier: ScoreTier;
-  score: number;
-  passed: boolean;
-  checks: ScoreCheck[];
-}
-
-/** Failing any of these is disqualifying even for the watchlist. */
-const HARD_CHECKS = new Set([
-  "top_market",
-  "bot_activity",
-  "both_sides",
-  "hold_time",
-  "skill",
-  "no_edge",
-  "candidate_age",
-  "copy_loss",
-]);
+export type Stage = 1 | 2 | 3;
 
 const pct = (x: number) => `${Math.round(x * 100)}%`;
 
-export function buildChecks(m: TraderMetrics, cfg: ScoringConfig, ctx: ScoreContext): ScoreCheck[] {
-  const atLeast = (
-    code: string,
-    label: string,
-    value: number | null,
-    threshold: number,
-    whenNull = false,
-  ): ScoreCheck => ({
-    code,
-    label,
-    value,
-    threshold,
-    ok: value === null ? whenNull : value >= threshold,
-  });
-  const atMost = (
-    code: string,
-    label: string,
-    value: number | null,
-    threshold: number,
-    whenNull = false,
-  ): ScoreCheck => ({
-    code,
-    label,
-    value,
-    threshold,
-    ok: value === null ? whenNull : value <= threshold,
-  });
+interface CheckSpec {
+  code: string;
+  stage: Stage;
+  hard: boolean;
+  label: string;
+  value: number | null;
+  threshold: number | null;
+  ok: boolean;
+  display?: string;
+}
 
-  const oosValue = m.oosRoi ?? (m.oosPnl === null ? null : Math.sign(m.oosPnl));
+const check = (c: CheckSpec): ScoreCheck => c;
+
+/** Every check, in stage order. Checks of stages not measured yet simply fail. */
+export function buildChecks(m: TraderMetrics, cfg: ScoringConfig): ScoreCheck[] {
+  const atLeast = (v: number | null, t: number) => v !== null && v >= t;
+  const atMost = (v: number | null, t: number) => v !== null && v <= t;
+  const days = (d: number | null) => (d === null ? "never" : `${d.toFixed(1)} days ago`);
+  const bot = Math.max(m.tradesPerDay ?? 0, m.recentTradesPerDay ?? 0);
 
   return [
-    atLeast("sample", `At least ${cfg.minResolved} resolved markets`, m.nResolved, cfg.minResolved),
-    atLeast(
-      "events",
-      `Spread over at least ${cfg.minEvents} different events`,
-      m.nEvents,
-      cfg.minEvents,
-    ),
-    {
-      code: "skill",
-      label: `Wins more often than prices predicted, each event counted once (sequential test over ${ctx.candidates} traders, FDR ${pct(cfg.fdrQ)})`,
-      value: m.eSkill,
-      threshold: Number.isFinite(ctx.eThreshold) ? ctx.eThreshold : null,
-      ok: (m.nHoldout ?? Infinity) >= cfg.minResolved && m.eSkill >= ctx.eThreshold,
-    },
-    atLeast(
-      "roi",
-      `Return on money risked ≥ ${pct(cfg.minRoiShrunk)} (adjusted for sample size)`,
-      m.roiShrunk,
-      cfg.minRoiShrunk,
-    ),
-    atMost(
-      "top_market",
-      `Biggest single win ≤ ${pct(cfg.maxTopMarketShare)} of all profits`,
-      m.topMarketShare,
-      cfg.maxTopMarketShare,
-    ),
-    atMost(
-      "top3_markets",
-      `Top 3 wins ≤ ${pct(cfg.maxTop3Share)} of all profits`,
-      m.top3Share,
-      cfg.maxTop3Share,
-    ),
-    atLeast("months", `Active for at least ${cfg.minMonths} months`, m.months, cfg.minMonths),
-    atLeast(
-      "profitable_months",
-      `Profitable in ≥ ${pct(cfg.minProfitableMonthsPct)} of months`,
-      m.profitableMonthsPct,
-      cfg.minProfitableMonthsPct,
-    ),
-    atLeast(
-      "recovery",
-      `Net profit ≥ ${cfg.minRecoveryFactor}× the worst drawdown`,
-      m.recoveryFactor,
-      cfg.minRecoveryFactor,
-    ),
-    {
-      // Lifetime average and, when looked up, the last 30 days (a lifetime average dilutes
-      // a wallet that recently turned bot); mostly redeems/merges/conversions = bot too.
-      code: "bot_activity",
-      label: `Not a bot (≤ ${cfg.maxTradesPerDay} trades/day, lifetime and last 30 days; not mostly redeems/merges/conversions)`,
-      value: Math.max(m.tradesPerDay ?? 0, m.recentTradesPerDay ?? 0),
-      threshold: cfg.maxTradesPerDay,
+    // Stage 1: pace and consistency
+    check({
+      code: "last_trade_hard",
+      stage: 1,
+      hard: true,
+      label: `Traded in the last ${cfg.hardMaxDaysSinceTrade} days`,
+      value: m.daysSinceTrade,
+      threshold: cfg.hardMaxDaysSinceTrade,
+      ok: atMost(m.daysSinceTrade, cfg.hardMaxDaysSinceTrade),
+      display: days(m.daysSinceTrade),
+    }),
+    check({
+      code: "last_trade",
+      stage: 1,
+      hard: false,
+      label: `Traded in the last ${cfg.maxDaysSinceTrade} days`,
+      value: m.daysSinceTrade,
+      threshold: cfg.maxDaysSinceTrade,
+      ok: atMost(m.daysSinceTrade, cfg.maxDaysSinceTrade),
+      display: days(m.daysSinceTrade),
+    }),
+    check({
+      code: "active_weeks",
+      stage: 1,
+      hard: false,
+      label: `Traded in at least ${cfg.minActiveWeeks4} of the last 4 weeks`,
+      value: m.activeWeeks4,
+      threshold: cfg.minActiveWeeks4,
+      ok: m.activeWeeks4 >= cfg.minActiveWeeks4,
+      display: `${m.activeWeeks4} of 4`,
+    }),
+    check({
+      code: "active_days",
+      stage: 1,
+      hard: false,
+      label: `Traded on at least ${cfg.minActiveDays30} of the last 30 days`,
+      value: m.activeDays30,
+      threshold: cfg.minActiveDays30,
+      ok: m.activeDays30 >= cfg.minActiveDays30,
+      display: `${m.activeDays30} days`,
+    }),
+    check({
+      code: "pnl_30d",
+      stage: 1,
+      hard: true,
+      label: "Made money over the last 30 days",
+      value: m.pnl30d,
+      threshold: 0,
+      ok: m.pnl30d !== null && m.pnl30d > 0,
+      display: m.pnl30d === null ? "no data" : usd(m.pnl30d, { sign: true }),
+    }),
+    check({
+      code: "pnl_window",
+      stage: 1,
+      hard: false,
+      label: `Made money over the last ${cfg.windowDays} days`,
+      value: m.pnlWindow,
+      threshold: 0,
+      ok: m.pnlWindow !== null && m.pnlWindow > 0,
+      display: m.pnlWindow === null ? "no data" : usd(m.pnlWindow, { sign: true }),
+    }),
+    check({
+      code: "weekly",
+      stage: 1,
+      hard: false,
+      label: `Profitable in ≥ ${pct(cfg.minProfitableWeeksPct)} of active weeks (at least ${cfg.minActiveWeeks12} active of the last 12)`,
+      value: m.profitableWeeksPct,
+      threshold: cfg.minProfitableWeeksPct,
       ok:
-        Math.max(m.tradesPerDay ?? 0, m.recentTradesPerDay ?? 0) <= cfg.maxTradesPerDay &&
-        (m.recentRedeemMergeShare ?? 0) <= MAX_REDEEM_MERGE_SHARE,
-    },
-    atMost(
-      "both_sides",
-      `Not a market maker (buys both sides in ≤ ${pct(cfg.maxBothSidesRatio)} of markets)`,
-      m.bothSidesRatio,
-      cfg.maxBothSidesRatio,
-    ),
-    atLeast(
-      "hold_time",
-      `Holds positions long enough to copy (median ≥ ${cfg.minMedianHoldHours}h)`,
-      m.medianHoldHours,
-      cfg.minMedianHoldHours,
-    ),
-    atLeast(
-      "copy_roi",
-      `Still profitable when copied ${Math.round(cfg.copyDelaySeconds / 60)} min late` +
-        (cfg.copyRoiZ > 0 ? `, ${pct(normalCdf(cfg.copyRoiZ))} confident` : "") +
+        m.activeWeeks12 >= cfg.minActiveWeeks12 &&
+        atLeast(m.profitableWeeksPct, cfg.minProfitableWeeksPct),
+      display: `${m.profitableWeeks12} of ${m.activeWeeks12} weeks`,
+    }),
+    check({
+      code: "recovery",
+      stage: 1,
+      hard: false,
+      label: `Profit over ${cfg.windowDays} days ≥ ${cfg.minRecoveryFactor}× the worst drawdown`,
+      value: m.recoveryWindow,
+      threshold: cfg.minRecoveryFactor,
+      ok: atLeast(m.recoveryWindow, cfg.minRecoveryFactor),
+    }),
+
+    // Stage 2: positions over the window
+    check({
+      code: "sample",
+      stage: 2,
+      hard: false,
+      label: `At least ${cfg.minResolved} settled bets over ${cfg.minEvents} different events (last ${cfg.windowDays} days)`,
+      value: m.nResolved,
+      threshold: cfg.minResolved,
+      ok: m.nResolved >= cfg.minResolved && m.nEvents >= cfg.minEvents,
+      display: `${m.nResolved} bets / ${m.nEvents} events`,
+    }),
+    check({
+      code: "roi",
+      stage: 2,
+      hard: false,
+      label: `Return on money risked ≥ ${pct(cfg.minRoiShrunk)} (adjusted for sample size)`,
+      value: m.roiShrunk,
+      threshold: cfg.minRoiShrunk,
+      ok: atLeast(m.roiShrunk, cfg.minRoiShrunk),
+    }),
+    check({
+      code: "edge",
+      stage: 2,
+      hard: false,
+      label: `Wins more often than prices predicted (z ≥ ${cfg.minZSkill})`,
+      value: m.zSkill,
+      threshold: cfg.minZSkill,
+      ok: atLeast(m.zSkill, cfg.minZSkill),
+    }),
+    check({
+      code: "top_market",
+      stage: 2,
+      hard: true,
+      label: `Biggest single win ≤ ${pct(cfg.maxTopMarketShare)} of all profits`,
+      value: m.topMarketShare,
+      threshold: cfg.maxTopMarketShare,
+      ok: atMost(m.topMarketShare, cfg.maxTopMarketShare),
+    }),
+    check({
+      code: "top3_markets",
+      stage: 2,
+      hard: false,
+      label: `Top 3 wins ≤ ${pct(cfg.maxTop3Share)} of all profits`,
+      value: m.top3Share,
+      threshold: cfg.maxTop3Share,
+      ok: atMost(m.top3Share, cfg.maxTop3Share),
+    }),
+    check({
+      code: "bot_activity",
+      stage: 2,
+      hard: true,
+      label: `Not a bot (≤ ${cfg.maxTradesPerDay} trades/day, lifetime and last 30 days; not mostly redeems/merges)`,
+      value: bot,
+      threshold: cfg.maxTradesPerDay,
+      ok: bot <= cfg.maxTradesPerDay && (m.recentRedeemMergeShare ?? 0) <= MAX_REDEEM_MERGE_SHARE,
+    }),
+    check({
+      code: "both_sides",
+      stage: 2,
+      hard: true,
+      label: `Not a market maker (buys both sides in ≤ ${pct(cfg.maxBothSidesRatio)} of markets)`,
+      value: m.bothSidesRatio,
+      threshold: cfg.maxBothSidesRatio,
+      ok: m.bothSidesRatio <= cfg.maxBothSidesRatio,
+    }),
+    check({
+      code: "hold_time",
+      stage: 2,
+      hard: true,
+      label: `Holds positions long enough to copy (median ≥ ${cfg.minMedianHoldHours}h)`,
+      value: m.medianHoldHours,
+      threshold: cfg.minMedianHoldHours,
+      ok: atLeast(m.medianHoldHours, cfg.minMedianHoldHours),
+    }),
+    check({
+      code: "copyable_count",
+      stage: 2,
+      hard: false,
+      label: `At least ${cfg.minCopyableBuys30d} copyable new bets in the last 30 days`,
+      value: m.copyableBuys30d,
+      threshold: cfg.minCopyableBuys30d,
+      ok: m.copyableBuys30d >= cfg.minCopyableBuys30d,
+    }),
+    check({
+      code: "copyable_share",
+      stage: 2,
+      hard: false,
+      label: `At least ${pct(cfg.minCopyableShare)} of new bets are ones the engine can copy`,
+      value: m.copyableShare30d,
+      threshold: cfg.minCopyableShare,
+      ok: atLeast(m.copyableShare30d, cfg.minCopyableShare),
+    }),
+
+    // Stage 3: copy replay
+    check({
+      code: "copy_return",
+      stage: 3,
+      hard: true,
+      label:
+        `Makes money when copied ${Math.round(cfg.copyDelaySeconds / 60)} min late, with fees` +
         (m.nCopyReplays >= cfg.minCopyReplays
           ? ` (${m.nCopyReplays} trades replayed)`
           : m.nCopyReplays > 0
             ? ` (only ${m.nCopyReplays} trades to replay; needs ${cfg.minCopyReplays})`
             : ""),
-      m.copyAdjRoi,
-      cfg.minCopyAdjRoi + Number.EPSILON,
-    ),
-    // Hard: copying clearly loses money (not measured = no verdict; copy_roi still has to pass).
-    atLeast(
-      "copy_loss",
-      `Doesn't clearly lose money when copied (copy return + ${cfg.copyLossZ} standard errors ≥ 0)`,
-      m.copyRoiUpper,
-      0,
-      true,
-    ),
-    {
-      ...atLeast(
-        "recent",
-        `Still winning in the last ${cfg.oosDays} days (out of sample)`,
-        oosValue,
-        cfg.minOosRoi + Number.EPSILON,
-      ),
-      // Too few finished bets for a return: judged by the P&L direction (±1), which the page
-      // used to show as ±100% (UI-12).
-      ...(m.oosRoi === null &&
-        m.oosPnl !== null && { display: `P&L ${usd(m.oosPnl, { sign: true })}` }),
-    },
-    atMost(
-      "active",
-      `Traded in the last ${cfg.maxDaysSinceTrade} days`,
-      m.daysSinceTrade,
-      cfg.maxDaysSinceTrade,
-    ),
-    // Forward holdout: skill is tested only on bets placed after the trader was first picked.
-    ...(m.nHoldout === null || m.nHoldout === undefined
-      ? []
-      : [
-          atLeast(
-            "holdout_sample",
-            `At least ${cfg.minResolved} resolved bets since first picked (skill is tested on these only)`,
-            m.nHoldout,
-            cfg.minResolved,
-          ),
-          // A Candidate stays one while evidence builds; these two end it (audit R2, R6).
-          atMost(
-            "no_edge",
-            `Not shown to have an edge below ${Math.round(cfg.minEdge * 100)} points (95% confident)`,
-            m.eNoEdge,
-            NO_EDGE_EVIDENCE,
-          ),
-          {
-            code: "candidate_age",
-            label: `Skill proven within ${cfg.maxCandidateDays} days of being picked`,
-            value: m.holdoutDays,
-            threshold: cfg.maxCandidateDays,
-            ok:
-              (m.holdoutDays ?? 0) < cfg.maxCandidateDays ||
-              ((m.nHoldout ?? 0) >= cfg.minResolved && m.eSkill >= ctx.eThreshold),
-          },
-        ]),
+      value: m.copyRoi,
+      threshold: 0,
+      ok: m.copyRoi !== null && m.copyRoi > 0,
+    }),
+    check({
+      code: "copy_loss",
+      stage: 3,
+      hard: true,
+      label: `Doesn't clearly lose money when copied (copy return + ${cfg.copyLossZ} standard errors ≥ 0)`,
+      value: m.copyRoiUpper,
+      threshold: 0,
+      // Not measured = no verdict here; copy_return still has to pass.
+      ok: m.copyRoiUpper === null || m.copyRoiUpper >= 0,
+    }),
   ];
 }
 
-/** Skill checks that are still building evidence (they can't count against the tier yet). */
-const PENDING_SKILL = new Set(["holdout_sample", "skill"]);
-
-export interface ProvenStatus {
-  proven: boolean;
-  days: number | null;
-  copies: number | null;
-  /** Cautious copy return since Verified (copyRoiZ standard errors below the average). */
-  copyRoi: number | null;
+export interface Verdict {
+  qualified: boolean;
+  hardFails: number;
+  softMisses: number;
 }
 
-/**
- * Proven (owner, 2026-11-10): copies of the trader's bets since they became Verified cover
- * at least `provenMinDays` days and `provenMinCopies` copied bets, with a cautious copy
- * return above 0. Only decides the tier of a trader who passes every check.
- */
-export function provenStatus(m: TraderMetrics, cfg: ScoringConfig): ProvenStatus {
-  const days = m.sinceVerifiedDays ?? null;
-  const copies = m.sinceVerifiedCopies ?? null;
-  const copyRoi = m.sinceVerifiedCopyRoi ?? null;
+/** The verdict on the checks of stages up to `stage` (all by default). */
+export function verdict(checks: ScoreCheck[], cfg: ScoringConfig, stage: Stage = 3): Verdict {
+  const inScope = checks.filter((c) => (c.stage ?? 3) <= stage);
+  const hardFails = inScope.filter((c) => c.hard && !c.ok).length;
+  const softMisses = inScope.filter((c) => !c.hard && !c.ok).length;
   return {
-    proven:
-      days !== null &&
-      copies !== null &&
-      copyRoi !== null &&
-      days >= cfg.provenMinDays &&
-      copies >= cfg.provenMinCopies &&
-      copyRoi > 0,
-    days,
-    copies,
-    copyRoi,
+    qualified: hardFails === 0 && softMisses <= cfg.maxSoftMisses,
+    hardFails,
+    softMisses,
   };
-}
-
-/**
- * Profitable months, shrunk toward 50% for few months: (wins + 2) / (months + 4), so 15 of
- * 18 (0.77) beats 3 of 3 (0.71). Used by the composite score only; the pass/fail check
- * stays on the raw share.
- */
-export function shrunkProfitableMonths(m: Pick<TraderMetrics, "months" | "profitableMonthsPct">) {
-  if (m.profitableMonthsPct === null || m.months <= 0) return 0;
-  const wins = Math.round(m.profitableMonthsPct * m.months);
-  return (wins + 2) / (m.months + 4);
 }
 
 /** Recovery factor on a log scale: 2× → 0.46, 5× → 0.75, 10× or more → 1, 0 or less → 0. */
@@ -258,81 +265,49 @@ export function recoveryPart(recoveryFactor: number | null): number {
   return clamp(Math.log1p(Math.max(0, recoveryFactor ?? 0)) / Math.log(11));
 }
 
-/**
- * Weighted composite (0–100). Higher = stronger, more reliable edge. Owner, 2026-11-26:
- * copy return (the only part with delay, slippage and fees) 10 → 20 points and 0 when not
- * measured (it was 5, above a measured +8%); skill 25 → 20; return on risk 15 → 10;
- * profitable months keep 25 but shrunk for few months; recovery factor replaces the daily
- * dollar Sharpe (which punished big winning days and grew with bet size).
- */
-export function compositeScore(m: TraderMetrics): number {
-  const parts = [
-    20 * clamp((m.zSkill ?? 0) / 4),
-    10 * clamp((m.roiShrunk ?? 0) / 0.3),
-    25 * shrunkProfitableMonths(m),
-    10 * recoveryPart(m.recoveryFactor),
-    10 * (1 - (m.topMarketShare ?? 1)),
-    20 * clamp((m.copyAdjRoi ?? 0) / 0.2),
-    5 * clamp(Math.log(Math.max(1, m.nResolved)) / Math.log(500)),
-  ];
-  return Math.round(parts.reduce((a, b) => a + b, 0) * 10) / 10;
+/** Profitable weeks shrunk toward 50% for few weeks: (wins + 2) / (weeks + 4). */
+export function shrunkProfitableWeeks(
+  m: Pick<TraderMetrics, "profitableWeeks12" | "activeWeeks12">,
+) {
+  return (m.profitableWeeks12 + 2) / (m.activeWeeks12 + 4);
 }
 
-export function scoreTrader(m: TraderMetrics, cfg: ScoringConfig, ctx: ScoreContext): ScoreResult {
-  const checks = buildChecks(m, cfg, ctx);
-  const score = compositeScore(m);
+/** 1 when the last trade is ≤ 2 days old, 0.5 at 5 days, 0 at 7 days or never. */
+export function recencyFactor(daysSinceTrade: number | null): number {
+  if (daysSinceTrade === null) return 0;
+  if (daysSinceTrade <= 2) return 1;
+  if (daysSinceTrade <= 5) return 1 - (0.5 * (daysSinceTrade - 2)) / 3;
+  if (daysSinceTrade <= 7) return 0.5 - (0.5 * (daysSinceTrade - 5)) / 2;
+  return 0;
+}
+
+/** The parts of the composite score, in points (sum = score). */
+export function scoreParts(m: TraderMetrics) {
   return {
-    tier: assignTier(checks, m, cfg, score),
-    score,
-    passed: checks.every((c) => c.ok),
-    checks,
+    copy: 30 * clamp((m.copyRoiShrunk ?? 0) / 0.15),
+    consistency: 25 * shrunkProfitableWeeks(m),
+    pace: 15 * clamp(m.copyableBuys30d / 30) * recencyFactor(m.daysSinceTrade),
+    edge: 15 * clamp((m.zSkill ?? 0) / 3),
+    recovery: 10 * recoveryPart(m.recoveryWindow),
+    diversification: 5 * (1 - (m.top3Share ?? 1)),
   };
 }
 
 /**
- * The tier this trader would get if the copy check passed. Before Stage 2's replays, copy
- * ROI isn't measured and fails for everyone; this tells the shortlist who is a would-be
- * Verified/Elite/Candidate rather than a Watchlist trader.
+ * Weighted composite (0–100) for ranking: copy return 30, weekly consistency 25, pace 15,
+ * edge 15, recovery 10, diversification 5.
  */
-export function tierIfCopyable(m: TraderMetrics, r: ScoreResult, cfg: ScoringConfig): ScoreTier {
-  const checks = r.checks.map((c) => (c.code === "copy_roi" ? { ...c, ok: true } : c));
-  return assignTier(checks, m, cfg, r.score);
+export function compositeScore(m: TraderMetrics): number {
+  const total = Object.values(scoreParts(m)).reduce((a, b) => a + b, 0);
+  return Math.round(total * 10) / 10;
 }
 
-function assignTier(
-  checks: ScoreCheck[],
-  m: TraderMetrics,
-  cfg: ScoringConfig,
-  score: number,
-): ScoreTier {
-  const failed = checks.filter((c) => !c.ok);
-  const passed = failed.length === 0;
+export interface ScoreResult extends Verdict {
+  score: number;
+  checks: ScoreCheck[];
+}
 
-  // Skill not proven yet, but not disproven or timed out either: the skill checks are
-  // pending (Candidate), and the tier is judged on the rest.
-  const pending =
-    m.nHoldout !== null &&
-    m.nHoldout !== undefined &&
-    failed.some((c) => PENDING_SKILL.has(c.code)) &&
-    !failed.some((c) => c.code === "no_edge" || c.code === "candidate_age");
-  // Copies never replayed (owner, 2026-11-26): Stage 2 replays only 60 traders a day, so
-  // one still waiting in line isn't demoted for it. Passing still needs a measured copy
-  // check: `passed` above counts it as failed, so Verified/Elite/Proven stay out of reach.
-  const copyPending =
-    (m.copyReplayedAt ?? null) === null && failed.some((c) => c.code === "copy_roi");
-  const counted = failed.filter(
-    (c) => !(pending && PENDING_SKILL.has(c.code)) && !(copyPending && c.code === "copy_roi"),
-  );
-
-  if (passed)
-    return provenStatus(m, cfg).proven ? "proven" : score >= cfg.eliteScore ? "elite" : "verified";
-  if ((pending || copyPending) && counted.length === 0) return "candidate";
-  // CAPACITY rule, not a statistical one (audit R4): while skill is pending, at most 1 other
-  // failed check (owner, 2026-11-08), because the 3-miss rule put 104 of 150 on the
-  // Watchlist and Watchlist re-checks crowd out Candidates and new wallets. The 1 is not a
-  // confidence level; it trades some skilled traders for slots — in the power sim most
-  // skilled traders not found were rejected here (copy_roi and recent both noisy).
-  if (counted.length <= (pending ? 1 : 3) && !counted.some((c) => HARD_CHECKS.has(c.code)))
-    return "watchlist";
-  return "rejected";
+export function scoreTrader(m: TraderMetrics, cfg: ScoringConfig, stage: Stage = 3): ScoreResult {
+  const checks = buildChecks(m, cfg);
+  return { ...verdict(checks, cfg, stage), score: compositeScore(m), checks };
 }

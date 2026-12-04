@@ -1,7 +1,7 @@
 "use client";
 
 import { cn } from "cn";
-import { Activity, FlaskConical, House, LineChart, Settings, Users } from "lucide-react";
+import { Activity, House, LineChart, Settings, Users } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 
@@ -10,7 +10,6 @@ const LINKS = [
   { href: "/traders", label: "Traders", short: "Traders", icon: Users },
   { href: "/live", label: "Live", short: "Live", icon: Activity },
   { href: "/paper", label: "Paper trading", short: "Paper", icon: LineChart },
-  { href: "/backtest", label: "Backtest", short: "Backtest", icon: FlaskConical },
   { href: "/settings", label: "Settings", short: "Settings", icon: Settings },
 ] as const;
 

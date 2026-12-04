@@ -1,4 +1,4 @@
-import { CheckCircle2, ExternalLink, XCircle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ExternalLink, XCircle } from "lucide-react";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
@@ -7,11 +7,10 @@ import { Suspense } from "react";
 
 import { LineChart } from "@/components/charts/line-chart";
 import { PnlBars } from "@/components/charts/pnl-bars";
-import { Avatar, Signed, StatTile, TierBadge } from "@/components/common";
+import { Avatar, Signed, StatTile, StatusBadge } from "@/components/common";
 import { FollowButton } from "@/components/follow-button";
 import { HideButton } from "@/components/hide-button";
 import { LockedAction } from "@/components/locked-action";
-import { isAdmin } from "@/lib/admin";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
@@ -22,12 +21,12 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { isAdmin } from "@/lib/admin";
+import { getDb } from "@/lib/db/client";
 import type { ScoreCheck } from "@/lib/db/schema";
-import { historyNote, positionsNote } from "@/lib/explain";
 import {
   cents,
   copiedLate,
-  monthlyCumulative,
   num,
   pct,
   polymarketMarketUrl,
@@ -37,14 +36,12 @@ import {
   traderName,
   usd,
 } from "@/lib/format";
-import { getDb } from "@/lib/db/client";
 import { fetchRecentPositions, positionResult } from "@/lib/jobs/backfill";
-import type { ScoringConfig } from "@/lib/scoring/config";
 import type { TraderMetrics } from "@/lib/scoring/metrics";
-import { provenStatus } from "@/lib/scoring/score";
-import { normalCdf } from "@/lib/scoring/stats";
+import { scoreParts } from "@/lib/scoring/score";
 import { getScoringConfig } from "@/lib/settings";
 import { getTrader } from "@/lib/queries";
+import { daysLeft, unfollowDaysLeft } from "@/lib/traders-view";
 
 export const metadata: Metadata = { title: "Trader" };
 
@@ -52,12 +49,24 @@ const PCT_CHECKS = new Set([
   "roi",
   "top_market",
   "top3_markets",
-  "profitable_months",
+  "weekly",
   "both_sides",
-  "copy_roi",
+  "copyable_share",
+  "copy_return",
   "copy_loss",
-  "recent",
 ]);
+
+const STAGES = [
+  { stage: 1, title: "Pace and consistency" },
+  { stage: 2, title: "Their bets" },
+  { stage: 3, title: "Copying them" },
+] as const;
+
+const REMOVED_WHY = {
+  dismissed: "you said no to them",
+  expired: "nobody followed them while they were in Discover",
+  unfollowed: "they stayed unfollowed",
+} as const;
 
 /** What the Recent positions table shows: a stored row, or one loaded live. */
 interface PositionView {
@@ -75,86 +84,39 @@ interface PositionView {
   won: boolean | null;
 }
 
-function CheckRow({ ok, label, value }: { ok: boolean; label: string; value: string }) {
+function CheckRow({ c }: { c: ScoreCheck }) {
+  const Icon = c.ok ? CheckCircle2 : c.hard ? XCircle : AlertTriangle;
+  const tone = c.ok ? "text-yes" : c.hard ? "text-no" : "text-amber-600 dark:text-amber-400";
   return (
     <li className="flex items-start gap-2 text-sm">
-      {ok ? (
-        <CheckCircle2 className="text-yes mt-0.5 size-4 shrink-0" aria-label="Pass" />
-      ) : (
-        <XCircle className="text-no mt-0.5 size-4 shrink-0" aria-label="Fail" />
-      )}
-      <span className="flex-1">{label}</span>
-      <span className="text-muted-foreground pt-0.5 text-xs tabular-nums">{value}</span>
+      <Icon
+        className={`${tone} mt-0.5 size-4 shrink-0`}
+        aria-label={c.ok ? "Pass" : c.hard ? "Fail (disqualifying)" : "Miss (allowed once)"}
+      />
+      <span className="flex-1">
+        {c.label}
+        {!c.ok && !c.hard && <span className="text-muted-foreground"> · soft</span>}
+      </span>
+      <span className="text-muted-foreground pt-0.5 text-xs tabular-nums">{checkValue(c)}</span>
     </li>
-  );
-}
-
-/**
- * The Proven tier's record: the trader's bets since they became Verified, replayed as
- * copies (late, with slippage and fees). Shown once they've been Verified.
- */
-function ProvenRecord({
-  metrics,
-  cfg,
-  passed,
-}: {
-  metrics: Partial<TraderMetrics>;
-  cfg: ScoringConfig;
-  passed: boolean;
-}) {
-  if (typeof metrics.sinceVerifiedFrom !== "number") return null;
-  const p = provenStatus(metrics as TraderMetrics, cfg);
-  const since = new Date(metrics.sinceVerifiedFrom * 1000).toLocaleDateString("en-US", {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-    timeZone: "UTC",
-  });
-  const open = metrics.sinceVerifiedOpenCopies ?? 0;
-  return (
-    <div className="mt-5 border-t pt-4">
-      <p className="text-sm font-medium">Proven record</p>
-      <p className="text-muted-foreground mt-0.5 mb-3 text-xs">
-        Their bets since they were verified ({since}), copied late with slippage and fees.
-        {passed ? "" : " Counts only while every check above passes."}
-      </p>
-      <ul className="space-y-2.5">
-        <CheckRow
-          ok={p.days !== null && p.days >= cfg.provenMinDays}
-          label={`At least ${cfg.provenMinDays} days since verified`}
-          value={p.days === null ? "not measured" : `${num(p.days, 0)} days`}
-        />
-        <CheckRow
-          ok={p.copies !== null && p.copies >= cfg.provenMinCopies}
-          label={`At least ${cfg.provenMinCopies} copied bets since verified`}
-          value={
-            p.copies === null
-              ? "not replayed"
-              : `${p.copies} bets${open ? ` (${open} still open)` : ""}`
-          }
-        />
-        <CheckRow
-          ok={p.copyRoi !== null && p.copyRoi > 0}
-          label={
-            "Copying them made money since" +
-            (cfg.copyRoiZ > 0 ? ` (${pct(normalCdf(cfg.copyRoiZ), 0)} confident)` : "")
-          }
-          value={p.copyRoi === null ? "not measured" : pct(p.copyRoi, 1, { sign: true })}
-        />
-      </ul>
-    </div>
   );
 }
 
 function checkValue(c: ScoreCheck): string {
   if (c.display) return c.display;
   if (c.value === null) return "not measured";
-  if (c.code === "skill" || c.code === "no_edge") return `evidence ×${num(c.value, 1)}`;
-  if (c.code === "candidate_age") return `${num(c.value, 0)} days`;
   if (c.code === "hold_time") return `${num(c.value, 1)} h`;
-  if (c.code === "active") return `${num(c.value, 1)} days ago`;
+  if (c.code === "edge") return `z = ${num(c.value, 2)}`;
   if (PCT_CHECKS.has(c.code)) return pct(c.value, 1);
   return num(c.value, c.code === "recovery" ? 2 : 0);
+}
+
+function weekLabel(start: number): string {
+  return new Date((start + 86_400) * 1000).toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    timeZone: "UTC",
+  });
 }
 
 export default function TraderPage({ params }: PageProps<"/traders/[wallet]">) {
@@ -168,16 +130,43 @@ export default function TraderPage({ params }: PageProps<"/traders/[wallet]">) {
 async function TraderDetail({ params }: { params: PageProps<"/traders/[wallet]">["params"] }) {
   await connection();
   const { wallet } = await params;
-  const [data, admin, scoring] = await Promise.all([
+  const [data, admin, cfg] = await Promise.all([
     getTrader(wallet.toLowerCase()),
     isAdmin(),
     getScoringConfig(getDb()),
   ]);
   if (!data) notFound();
-  const { trader, score, follow, pnl, hidden } = data;
-  // Nothing stored (Candidates and Rejected traders are pruned after scoring): an unlocked
-  // admin gets the latest positions live from Polymarket (owner, 2026-11-10). Visitors'
-  // page loads never call Polymarket (UI-17), so they keep the note.
+  if (data.removed) {
+    const r = data.removed;
+    return (
+      <div className="space-y-4">
+        <Link
+          href="/traders"
+          className="text-muted-foreground hover:text-foreground -my-2 inline-block py-2 text-sm"
+        >
+          ← Traders
+        </Link>
+        <h1 className="text-xl font-semibold tracking-tight sm:text-2xl">Removed trader</h1>
+        <p className="text-muted-foreground max-w-2xl text-sm">
+          {shortAddress(r.wallet)} was removed {timeAgo(r.blockedAt)} because{" "}
+          {REMOVED_WHY[r.reason]}. Their data was deleted and they won&apos;t be suggested again.
+          Your paper trades copied from them are still in your history. To follow them anyway, paste
+          the wallet into “Follow any Polymarket wallet” in Settings.{" "}
+          <a
+            href={polymarketProfileUrl(r.wallet)}
+            target="_blank"
+            rel="noreferrer"
+            className="hover:text-foreground inline-flex items-center gap-1 underline"
+          >
+            Polymarket profile <ExternalLink className="size-3" aria-hidden />
+          </a>
+        </p>
+      </div>
+    );
+  }
+  const { trader, score, follow, pnl } = data;
+  // Nothing stored yet: an unlocked admin gets the latest positions live from Polymarket.
+  // Visitors' page loads never call Polymarket (UI-17), so they keep the note.
   let positions: PositionView[] = data.positions;
   let live: "loaded" | "failed" | null = null;
   if (positions.length === 0 && admin) {
@@ -188,27 +177,13 @@ async function TraderDetail({ params }: { params: PageProps<"/traders/[wallet]">
       live = "failed";
     }
   }
-  const metrics = (score?.metrics ?? {}) as {
-    monthlyPnl?: Array<{ month: string; pnl: number }>;
-    resolvedWinRate?: number | null;
-    recoveryFactor?: number | null;
-    nCopyReplays?: number;
-    copyAdjRoiMean?: number | null;
-    copyReplayDays?: number | null;
-    copyOpenReplays?: number;
-    copyDelaySeconds?: number;
-    nClosed?: number;
-    nHoldout?: number | null;
-    worstMarketLoss?: number | null;
-    worstLossShare?: number | null;
-    sizingSkill?: number | null;
-    equalWeightRoi?: number | null;
-  };
-  // Added 2026-11-26: scores saved before then don't have these until the next scoring run.
-  const notYet = "Shown after the next scoring run";
+  const m = (score?.metrics ?? null) as (TraderMetrics & { copyDelaySeconds?: number }) | null;
   const name = traderName(trader);
-  const passed = score?.checks.filter((c) => c.ok).length ?? 0;
-  const monthly = monthlyCumulative(metrics.monthlyPnl);
+  const fails = score?.checks.filter((c) => !c.ok).length ?? 0;
+  const left = !follow ? daysLeft(trader.surfacedAt, cfg.discoverDays) : null;
+  const pausedLeft =
+    follow && !follow.enabled ? unfollowDaysLeft(follow.unfollowedAt, cfg.unfollowedDays) : null;
+  const parts = m ? scoreParts(m) : null;
 
   return (
     <div className="space-y-4 sm:space-y-6">
@@ -216,7 +191,7 @@ async function TraderDetail({ params }: { params: PageProps<"/traders/[wallet]">
         href="/traders"
         className="text-muted-foreground hover:text-foreground -my-2 inline-block py-2 text-sm"
       >
-        ← All traders
+        ← Traders
       </Link>
 
       <div className="flex flex-wrap items-center gap-3 sm:gap-4">
@@ -224,7 +199,7 @@ async function TraderDetail({ params }: { params: PageProps<"/traders/[wallet]">
         <div className="min-w-0 flex-1">
           <h1 className="truncate text-xl font-semibold tracking-tight sm:text-2xl">{name}</h1>
           <div className="text-muted-foreground mt-1 flex flex-wrap items-center gap-2 text-sm">
-            {score && <TierBadge tier={score.tier} />}
+            <StatusBadge qualified={score ? score.qualified : null} failing={fails} />
             <a
               href={polymarketProfileUrl(trader.wallet)}
               target="_blank"
@@ -236,6 +211,17 @@ async function TraderDetail({ params }: { params: PageProps<"/traders/[wallet]">
             {trader.xUsername && <span>@{trader.xUsername}</span>}
             {score?.primaryCategory && (
               <span className="capitalize">· {score.primaryCategory}</span>
+            )}
+            {left !== null && (
+              <span className={left <= 2 ? "text-no font-medium" : undefined}>
+                ·{" "}
+                {left === 0 ? "removed at the next daily run" : `in Discover for ${left} more days`}
+              </span>
+            )}
+            {pausedLeft !== null && (
+              <span className="text-no">
+                · paused, removed {pausedLeft === 0 ? "at the next run" : `in ${pausedLeft} days`}
+              </span>
             )}
           </div>
         </div>
@@ -249,10 +235,8 @@ async function TraderDetail({ params }: { params: PageProps<"/traders/[wallet]">
         )}
         {admin ? (
           <div className="flex items-center gap-1">
-            <HideButton wallet={trader.wallet} hidden={!!hidden} size="default" />
-            {!hidden && (
-              <FollowButton wallet={trader.wallet} following={!!follow?.enabled} size="default" />
-            )}
+            <HideButton wallet={trader.wallet} size="default" />
+            <FollowButton wallet={trader.wallet} following={!!follow?.enabled} size="default" />
           </div>
         ) : follow?.enabled ? (
           <span className="bg-yes/10 text-yes rounded-full px-3 py-1.5 text-sm font-semibold">
@@ -263,123 +247,117 @@ async function TraderDetail({ params }: { params: PageProps<"/traders/[wallet]">
         )}
       </div>
 
-      {!score ? (
-        <p className="text-muted-foreground">This trader hasn&apos;t been scored yet.</p>
+      {!score || !m ? (
+        <p className="text-muted-foreground">
+          This trader hasn&apos;t been screened yet. The next daily run measures them.
+        </p>
       ) : (
         <>
           <div className="grid grid-cols-2 gap-2 sm:gap-3 md:grid-cols-4">
             <StatTile
-              label="Realized P&L"
-              value={usd(score.totalPnl, { compact: true, sign: true })}
-              tone={(score.totalPnl ?? 0) >= 0 ? "gain" : "loss"}
+              label="Pace"
+              value={`~${Math.round(m.tradesPerWeek)} trades/wk`}
+              hint={`${m.activeDays30} of the last 30 days · ${m.activeWeeks4} of 4 weeks · last trade ${m.lastTradeAt ? timeAgo(new Date(m.lastTradeAt * 1000)) : "unknown"}`}
+            />
+            <StatTile
+              label="Profitable weeks"
+              value={`${m.profitableWeeks12} / ${m.activeWeeks12}`}
+              hint="active weeks of the last 12 that made money"
+            />
+            <StatTile
+              label={`If copied ${copiedLate(m.copyDelaySeconds, cfg.copyDelaySeconds)}`}
+              value={pct(m.copyRoi, 1, { sign: true })}
+              tone={m.copyRoi === null ? undefined : m.copyRoi >= 0 ? "gain" : "loss"}
               hint={
-                typeof metrics.nClosed === "number"
-                  ? `${metrics.nClosed} finished positions`
-                  : `${score.nResolved} resolved markets`
+                m.nCopyReplays > 0
+                  ? `${m.nCopyReplays} of their trades replayed with slippage and fees` +
+                    (m.copyOpenReplays ? ` (${m.copyOpenReplays} still open)` : "") +
+                    (m.copyReplayedAt ? ` · ${timeAgo(new Date(m.copyReplayedAt * 1000))}` : "")
+                  : "Not replayed yet"
               }
             />
             <StatTile
+              label="Last 30 days"
+              value={usd(m.pnl30d, { compact: true, sign: true })}
+              tone={(m.pnl30d ?? 0) >= 0 ? "gain" : "loss"}
+              hint={`${usd(m.pnlWindow, { compact: true, sign: true })} over ${cfg.windowDays} days · recovery ${num(m.recoveryWindow, 1)}×`}
+            />
+            <StatTile
               label="Return on risk"
-              value={pct(score.roi, 1, { sign: true })}
-              hint={`${pct(score.roiShrunk, 1)} after sample-size adjustment`}
+              value={pct(m.roi, 1, { sign: true })}
+              hint={`${m.nClosed} finished bets in ${cfg.windowDays} days · ${pct(m.roiShrunk, 1)} after sample-size adjustment`}
             />
             <StatTile
               label="Wins vs. expected"
               value={
-                metrics.resolvedWinRate === null || metrics.resolvedWinRate === undefined
-                  ? "—"
-                  : `${pct(metrics.resolvedWinRate, 0)} / ${pct(score.expectedWinRate, 0)}`
+                m.winRate === null ? "—" : `${pct(m.winRate, 0)} / ${pct(m.expectedWinRate, 0)}`
               }
-              hint={
-                typeof metrics.nHoldout === "number" && metrics.nHoldout > 0
-                  ? `Skill z = ${num(score.zSkill, 2)} · ${metrics.nHoldout} bets since picked`
-                  : "Measured only on bets placed since they were picked; none settled yet"
-              }
-            />
-            <StatTile
-              label={`If copied ${copiedLate(metrics.copyDelaySeconds, scoring.copyDelaySeconds)}`}
-              value={pct(score.copyAdjRoi, 1, { sign: true })}
-              tone={score.copyAdjRoi === null ? undefined : score.copyAdjRoi >= 0 ? "gain" : "loss"}
-              hint={
-                typeof metrics.copyAdjRoiMean === "number"
-                  ? `Cautious estimate · average ${pct(metrics.copyAdjRoiMean, 1, { sign: true })} over ${metrics.nCopyReplays} trades` +
-                    (typeof metrics.copyReplayDays === "number"
-                      ? ` in ${Math.max(1, Math.round(metrics.copyReplayDays))} days`
-                      : "") +
-                    (metrics.copyOpenReplays ? ` (${metrics.copyOpenReplays} still open)` : "")
-                  : typeof metrics.nCopyReplays === "number" && metrics.nCopyReplays > 0
-                    ? `Replayed ${metrics.nCopyReplays} of their trades`
-                    : "Delayed entry + spread + fees"
-              }
-            />
-            <StatTile
-              label="Profitable months"
-              value={pct(score.profitableMonthsPct, 0)}
-              hint={`Recovery ${num(metrics.recoveryFactor, 1)}× worst drawdown`}
+              hint={`Edge z = ${num(m.zSkill, 2)} over ${m.nResolved} settled bets (${m.nEvents} events)`}
             />
             <StatTile
               label="Biggest win share"
-              value={pct(score.topMarketShare, 0)}
-              hint="of all profits (lower = steadier)"
+              value={pct(m.topMarketShare, 0)}
+              hint={`top 3: ${pct(m.top3Share, 0)} · worst loss ${usd(m.worstMarketLoss, { compact: true })}`}
             />
             <StatTile
-              label="Worst single loss"
-              value={usd(metrics.worstMarketLoss, { compact: true })}
-              tone={(metrics.worstMarketLoss ?? 0) < 0 ? "loss" : undefined}
-              hint={
-                metrics.worstMarketLoss === undefined
-                  ? notYet
-                  : metrics.worstMarketLoss === 0
-                    ? "No market lost money"
-                    : typeof metrics.worstLossShare === "number"
-                      ? `${pct(metrics.worstLossShare, 0)} of all profits, in one market`
-                      : "in one market"
+              label="Bets settle in"
+              value={
+                m.medianDaysToResolve === null
+                  ? "—"
+                  : m.medianDaysToResolve < 1
+                    ? "< 1 day"
+                    : `~${Math.round(m.medianDaysToResolve)} days`
               }
-            />
-            <StatTile
-              label="Sizing skill"
-              value={pct(metrics.sizingSkill, 1, { sign: true })}
-              tone={
-                typeof metrics.sizingSkill === "number"
-                  ? metrics.sizingSkill >= 0
-                    ? "gain"
-                    : "loss"
-                  : undefined
-              }
-              hint={
-                metrics.sizingSkill === undefined
-                  ? notYet
-                  : typeof metrics.sizingSkill === "number" &&
-                      typeof metrics.equalWeightRoi === "number"
-                    ? `${pct(metrics.equalWeightRoi + metrics.sizingSkill, 1, { sign: true })} by dollars vs. ${pct(metrics.equalWeightRoi, 1, { sign: true })} per bet: ` +
-                      (metrics.sizingSkill >= 0
-                        ? "their big bets do better"
-                        : "their big bets do worse")
-                    : "Big bets vs. small ones"
-              }
+              hint={`median · holds ${num(m.medianHoldHours, 0)} h · ${m.copyableBuys30d} copyable new bets in 30 days`}
             />
           </div>
 
           <div className="grid grid-cols-1 gap-4 sm:gap-6 lg:grid-cols-5">
             <Card className="gap-4 py-4 sm:gap-6 sm:py-6 lg:col-span-2">
               <CardHeader className="px-4 sm:px-6">
-                <CardTitle>Why this score</CardTitle>
+                <CardTitle>All checks</CardTitle>
                 <CardDescription>
-                  Passed {passed} of {score.checks.length} checks · updated{" "}
-                  {timeAgo(score.computedAt)}
+                  {score.qualified ? "Qualified" : "Not qualified"}: ✗ disqualifies; up to{" "}
+                  {cfg.maxSoftMisses} ⚠ allowed · updated {timeAgo(score.computedAt)}
                 </CardDescription>
               </CardHeader>
-              <CardContent className="px-4 sm:px-6">
-                <ul className="space-y-2.5">
-                  {score.checks.map((c) => (
-                    <CheckRow key={c.code} ok={c.ok} label={c.label} value={checkValue(c)} />
-                  ))}
-                </ul>
-                <ProvenRecord
-                  metrics={score.metrics as Partial<TraderMetrics>}
-                  cfg={scoring}
-                  passed={score.passed}
-                />
+              <CardContent className="space-y-5 px-4 sm:px-6">
+                {STAGES.map(({ stage, title }) => (
+                  <div key={stage}>
+                    <p className="mb-2 text-sm font-medium">{title}</p>
+                    <ul className="space-y-2.5">
+                      {score.checks
+                        .filter((c) => (c.stage ?? 3) === stage)
+                        .map((c) => (
+                          <CheckRow key={c.code} c={c} />
+                        ))}
+                    </ul>
+                  </div>
+                ))}
+                {parts && (
+                  <div className="border-t pt-4">
+                    <p className="mb-2 text-sm font-medium">Score breakdown</p>
+                    <ul className="text-muted-foreground space-y-1 text-xs tabular-nums">
+                      {(
+                        [
+                          ["Copy return", parts.copy, 30],
+                          ["Weekly consistency", parts.consistency, 25],
+                          ["Pace", parts.pace, 15],
+                          ["Edge over prices", parts.edge, 15],
+                          ["Drawdown recovery", parts.recovery, 10],
+                          ["Diversification", parts.diversification, 5],
+                        ] as const
+                      ).map(([label, v, max]) => (
+                        <li key={label} className="flex justify-between gap-2">
+                          <span>{label}</span>
+                          <span>
+                            {num(v, 1)} / {max}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
               </CardContent>
             </Card>
 
@@ -390,27 +368,29 @@ async function TraderDetail({ params }: { params: PageProps<"/traders/[wallet]">
                   <CardDescription>
                     {pnl.length > 0
                       ? "Realized + unrealized P&L, daily"
-                      : historyNote(score.tier, monthly.length > 0)}
+                      : "Day-by-day history is downloaded at the next daily check."}
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="px-4 sm:px-6">
-                  {/* Daily history is pruned for Candidates and Rejected traders (storage); the
-                      monthly P&L kept with their score still gives the shape. */}
-                  {pnl.length > 0 || monthly.length > 0 ? (
+                  {pnl.length > 0 && (
                     <LineChart
-                      data={pnl.length > 0 ? pnl.map((p) => ({ t: p.day, pnl: p.pnl })) : monthly}
+                      data={pnl.map((p) => ({ t: p.day, pnl: p.pnl }))}
                       series={[{ key: "pnl", label: "Cumulative P&L", color: "var(--series-1)" }]}
                     />
-                  ) : null}
+                  )}
                 </CardContent>
               </Card>
               <Card className="gap-4 py-4 sm:gap-6 sm:py-6">
                 <CardHeader className="px-4 sm:px-6">
-                  <CardTitle>Monthly profit & loss</CardTitle>
-                  <CardDescription>Consistent winners have mostly blue bars</CardDescription>
+                  <CardTitle>Weekly profit & loss</CardTitle>
+                  <CardDescription>
+                    Last 12 weeks · consistent winners have mostly blue bars
+                  </CardDescription>
                 </CardHeader>
                 <CardContent className="px-4 sm:px-6">
-                  <PnlBars data={metrics.monthlyPnl ?? []} />
+                  <PnlBars
+                    data={(m.weeks ?? []).map((w) => ({ month: weekLabel(w.start), pnl: w.pnl }))}
+                  />
                 </CardContent>
               </Card>
             </div>
@@ -421,7 +401,7 @@ async function TraderDetail({ params }: { params: PageProps<"/traders/[wallet]">
               <CardTitle>Recent positions</CardTitle>
               <CardDescription>
                 Latest 40 markets this trader was active in
-                {live === "loaded" && " · loaded live from Polymarket (not stored for this tier)"}
+                {live === "loaded" && " · loaded live from Polymarket (not stored for this trader)"}
               </CardDescription>
             </CardHeader>
             <CardContent className="px-4 sm:px-6">
@@ -431,7 +411,7 @@ async function TraderDetail({ params }: { params: PageProps<"/traders/[wallet]">
                     ? "Couldn't load this trader's positions from Polymarket right now. Reload to try again."
                     : live === "loaded"
                       ? "Polymarket has no positions with a known cost for this trader."
-                      : `${positionsNote(score?.tier, positions.length)}${admin ? "" : " Unlock to see the latest ones live."}`}
+                      : `Position history is downloaded at this trader's next daily check.${admin ? "" : " Unlock to see the latest ones live."}`}
                 </p>
               ) : (
                 <Table>

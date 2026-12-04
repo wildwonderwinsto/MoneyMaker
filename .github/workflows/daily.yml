@@ -1,6 +1,6 @@
 name: Daily trader scoring
 
-# Discover → backfill → resolve → score → backtest → prune, against the Supabase database.
+# Purge → discover → screen (pace, bets, copy replay) → cleanup, against the Supabase database.
 # Runs on GitHub's free runners so the heavy work never touches the free Render instance.
 on:
   schedule:
@@ -17,9 +17,9 @@ on:
   workflow_dispatch:
     inputs:
       limit:
-        description: "Daily full checks (re-checks + new wallets)"
+        description: "New wallets screened a day (below 400 the run doesn't count as the day's run)"
         required: false
-        default: "210"
+        default: "400"
 
 concurrency:
   group: daily-scoring
@@ -43,7 +43,7 @@ jobs:
       - run: npm run db:migrate
       - name: Run daily pipeline
         env:
-          LIMIT: ${{ inputs.limit || '210' }} # via env, never inlined into the script
+          LIMIT: ${{ inputs.limit || '400' }} # via env, never inlined into the script
         run: |
           [[ "$LIMIT" =~ ^[0-9]+$ ]] || { echo "limit must be a number"; exit 1; }
           # Scheduled runs skip if a run succeeded in the last 12 hours; manual runs always run.

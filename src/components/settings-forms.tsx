@@ -70,7 +70,7 @@ export function FollowRowControls({
           disabled={pending || enabled}
           aria-hidden={enabled}
           tabIndex={enabled ? -1 : undefined}
-          title="Remove from this list. Open copies still close when this trader sells."
+          title="Remove for good: their data is deleted and they won't be suggested again. Open copies still close when this trader sells."
           onClick={() => start(async () => setState(await removeFollowAction(wallet)))}
         >
           Remove

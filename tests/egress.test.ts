@@ -1,15 +1,14 @@
 /**
- * Database egress and churn guards (Supabase usage, 2026-11-29): the daily run loads each
- * trader's history once, and re-fetched positions/PnL are only rewritten when they changed.
+ * Database egress and churn guards (Supabase usage, 2026-11-29): re-fetched positions are
+ * only rewritten when they changed, and scoring reads only the columns it needs.
  */
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import type { Db } from "@/lib/db/client";
-import { traderPnlDaily, traderPositions, traders } from "@/lib/db/schema";
+import { traderPositions, traders } from "@/lib/db/schema";
 import { upsertPositions } from "@/lib/jobs/backfill";
-import { forgetInputs, withInputsCache } from "@/lib/jobs/inputsCache";
-import { loadInputs } from "@/lib/jobs/score";
+import { loadPositions } from "@/lib/jobs/score";
 
 import { createTestDb } from "./helpers/db";
 
@@ -73,41 +72,14 @@ describe("upsertPositions", () => {
   });
 });
 
-describe("loadInputs inside the daily run", () => {
-  it("reuses a trader's history until it is forgotten", async () => {
-    await db.insert(traderPnlDaily).values({ wallet: W, day: "2026-11-01", pnl: 5 });
-    await withInputsCache(async () => {
-      const first = (await loadInputs(db, [W], NOW)).inputs.get(W)!;
-      expect(first.positions).toHaveLength(2);
-      expect(first.pnlSeries).toHaveLength(1);
-
-      // A write that skipped forgetInputs is not seen: the history came from the cache.
-      await db.insert(traderPnlDaily).values({ wallet: W, day: "2026-11-02", pnl: 6 });
-      first.positions.length = 0; // callers get copies; this must not empty the cache
-      const cached = (await loadInputs(db, [W], NOW)).inputs.get(W)!;
-      expect(cached.positions).toHaveLength(2);
-      expect(cached.pnlSeries).toHaveLength(1);
-
-      forgetInputs([W]);
-      const fresh = (await loadInputs(db, [W], NOW)).inputs.get(W)!;
-      expect(fresh.pnlSeries).toHaveLength(2);
-    });
-  });
-
-  it("reads the database every time outside the daily run", async () => {
-    await db.insert(traderPnlDaily).values({ wallet: W, day: "2026-11-03", pnl: 7 });
-    const { inputs } = await loadInputs(db, [W], NOW);
-    expect(inputs.get(W)!.pnlSeries).toHaveLength(3);
-  });
-
+describe("loadPositions", () => {
   it("skips positions of unknown cost", async () => {
     await upsertPositions(db, [{ ...position("t3", 1), sharesBought: null }]);
-    const { inputs } = await loadInputs(db, [W], NOW);
-    expect(
-      inputs
-        .get(W)!
-        .positions.map((p) => p.tokenId)
-        .sort(),
-    ).toEqual(["t1", "t2"]);
+    const got = (await loadPositions(db, [W])).get(W)!;
+    expect(got.map((p) => p.tokenId).sort()).toEqual(["t1", "t2"]);
+  });
+
+  it("returns an empty list for a wallet with no rows", async () => {
+    expect((await loadPositions(db, ["0xnone"])).get("0xnone")).toEqual([]);
   });
 });

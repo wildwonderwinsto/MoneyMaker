@@ -18,19 +18,15 @@ export const START_OVER_CONFIRM = "delete everything";
 
 /** Emptied by Start over. A test fails if a table is in neither list. */
 export const WIPED_TABLES = [
-  "backtest_runs",
   "cursors",
   "equity_snapshots",
   "follows",
-  "hidden_traders",
   "job_runs",
   "leaderboard_snapshots",
   "markets",
-  "monthly_selections",
   "paper_fills",
   "paper_positions",
   "signals",
-  "skill_evidence",
   "trader_pnl_daily",
   "trader_positions",
   "trader_scores",
@@ -39,11 +35,13 @@ export const WIPED_TABLES = [
 ] as const;
 
 /**
- * Kept: settings + engine lease/status, the paper account (reset, not deleted), and the
- * personal bets, which are apart from the copy engine (owner, 2026-11-26).
+ * Kept: settings + engine lease/status, the paper account (reset, not deleted), the list of
+ * removed (blocked) traders, and the personal bets, which are apart from the copy engine (owner, 2026-11-26).
  */
 export const KEPT_TABLES = [
   "app_settings",
+  // Removed traders stay removed (owner, 2026-12-03: never suggest them again).
+  "blocked_wallets",
   "custom_bets",
   "custom_fills",
   "custom_portfolios",
