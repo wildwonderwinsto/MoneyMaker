@@ -255,7 +255,15 @@ describe("the verdict: hard checks and the soft-miss leeway", () => {
   });
 
   it("any hard failure disqualifies", () => {
-    for (const code of ["last_trade_hard", "pnl_30d", "top_market", "copy_return", "copy_loss"])
+    for (const code of [
+      "last_trade_hard",
+      "pnl_30d",
+      "sample",
+      "win_rate",
+      "top_market",
+      "copy_return",
+      "copy_loss",
+    ])
       expect(verdict(breakSoft([code]), cfg).qualified).toBe(false);
   });
 

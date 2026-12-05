@@ -7,7 +7,7 @@
  * Stage 3 (copyRoiStats) reads replayed copies.
  */
 import type { ScoringConfig } from "./config";
-import { mean, median } from "./stats";
+import { mean, median, wilsonLowerBound } from "./stats";
 
 const DAY = 86_400;
 const WEEK = 7 * DAY;
@@ -353,6 +353,13 @@ export interface TraderMetrics extends PaceMetrics {
   roi: number | null;
   roiShrunk: number | null;
   winRate: number | null;
+  /** Settled bets behind winRate (entry price inside the edge-test band). */
+  winBets: number;
+  /**
+   * Win rate adjusted for sample size (95% Wilson lower bound): 9 of 10 → 60%, 180 of 300
+   * → 54%, 240 of 300 → 75%. The ranking score uses this so a few lucky bets don't win.
+   */
+  winRateLow: number | null;
   expectedWinRate: number | null;
   zSkill: number | null;
   edgePerBet: number | null;
@@ -451,6 +458,8 @@ export function computeMetrics(input: MetricsInput, cfg: ScoringConfig): TraderM
     roi,
     roiShrunk: roi === null ? null : roi * (nClosed / (nClosed + cfg.roiShrinkK)),
     winRate: skill.n ? skill.wins / skill.n : null,
+    winBets: skill.n,
+    winRateLow: skill.n ? wilsonLowerBound(skill.wins, skill.n) : null,
     expectedWinRate: skill.n ? skill.expectedWins / skill.n : null,
     zSkill: skill.z,
     edgePerBet: skill.edgePerBet,

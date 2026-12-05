@@ -293,7 +293,12 @@ async function TraderDetail({ params }: { params: PageProps<"/traders/[wallet]">
               value={
                 m.winRate === null ? "—" : `${pct(m.winRate, 0)} / ${pct(m.expectedWinRate, 0)}`
               }
-              hint={`Edge z = ${num(m.zSkill, 2)} over ${m.nResolved} settled bets (${m.nEvents} events)`}
+              hint={
+                (m.winRateLow != null
+                  ? `${pct(m.winRateLow, 0)} after sample-size adjustment · `
+                  : "") +
+                `Edge z = ${num(m.zSkill, 2)} over ${m.nResolved} settled bets (${m.nEvents} events)`
+              }
             />
             <StatTile
               label="Biggest win share"
@@ -341,12 +346,13 @@ async function TraderDetail({ params }: { params: PageProps<"/traders/[wallet]">
                     <ul className="text-muted-foreground space-y-1 text-xs tabular-nums">
                       {(
                         [
-                          ["Copy return", parts.copy, 30],
-                          ["Weekly consistency", parts.consistency, 25],
-                          ["Pace", parts.pace, 15],
-                          ["Edge over prices", parts.edge, 15],
-                          ["Drawdown recovery", parts.recovery, 10],
-                          ["Diversification", parts.diversification, 5],
+                          ["Win rate (sample-adjusted)", parts.winRate, 50],
+                          ["Copy return", parts.copy, 15],
+                          ["Weekly consistency", parts.consistency, 12],
+                          ["Pace", parts.pace, 8],
+                          ["Edge over prices", parts.edge, 7],
+                          ["Drawdown recovery", parts.recovery, 5],
+                          ["Diversification", parts.diversification, 3],
                         ] as const
                       ).map(([label, v, max]) => (
                         <li key={label} className="flex justify-between gap-2">

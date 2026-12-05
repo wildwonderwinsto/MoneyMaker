@@ -10,7 +10,7 @@ import { usd } from "@/lib/format";
 
 import { MAX_REDEEM_MERGE_SHARE, type ScoringConfig } from "./config";
 import type { TraderMetrics } from "./metrics";
-import { clamp } from "./stats";
+import { clamp, wilsonLowerBound } from "./stats";
 
 export type Stage = 1 | 2 | 3;
 
@@ -124,7 +124,8 @@ export function buildChecks(m: TraderMetrics, cfg: ScoringConfig): ScoreCheck[] 
     check({
       code: "sample",
       stage: 2,
-      hard: false,
+      // Hard: accounts with only a few bets can't qualify on a lucky streak.
+      hard: true,
       label: `At least ${cfg.minResolved} settled bets over ${cfg.minEvents} different events (last ${cfg.windowDays} days)`,
       value: m.nResolved,
       threshold: cfg.minResolved,
@@ -290,21 +291,36 @@ export function recencyFactor(daysSinceTrade: number | null): number {
   return 0;
 }
 
+/**
+ * Sample-adjusted win rate as a 0–1 part: a lower bound of 40% or less → 0, 80% or more → 1.
+ * Metrics stored before winRateLow existed fall back to the raw rate over settled bets.
+ */
+export function winRatePart(
+  m: Pick<TraderMetrics, "winRate" | "winRateLow" | "nResolved">,
+): number {
+  const low =
+    m.winRateLow ??
+    (m.winRate === null ? 0 : wilsonLowerBound(m.winRate * m.nResolved, m.nResolved));
+  return clamp((low - 0.4) / 0.4);
+}
+
 /** The parts of the composite score, in points (sum = score). */
 export function scoreParts(m: TraderMetrics) {
   return {
-    copy: 30 * clamp((m.copyRoiShrunk ?? 0) / 0.15),
-    consistency: 25 * shrunkProfitableWeeks(m),
-    pace: 15 * clamp(m.copyableBuys30d / 30) * recencyFactor(m.daysSinceTrade),
-    edge: 15 * clamp((m.zSkill ?? 0) / 3),
-    recovery: 10 * recoveryPart(m.recoveryWindow),
-    diversification: 5 * (1 - (m.top3Share ?? 1)),
+    winRate: 50 * winRatePart(m),
+    copy: 15 * clamp((m.copyRoiShrunk ?? 0) / 0.15),
+    consistency: 12 * shrunkProfitableWeeks(m),
+    pace: 8 * clamp(m.copyableBuys30d / 30) * recencyFactor(m.daysSinceTrade),
+    edge: 7 * clamp((m.zSkill ?? 0) / 3),
+    recovery: 5 * recoveryPart(m.recoveryWindow),
+    diversification: 3 * (1 - (m.top3Share ?? 1)),
   };
 }
 
 /**
- * Weighted composite (0–100) for ranking: copy return 30, weekly consistency 25, pace 15,
- * edge 15, recovery 10, diversification 5.
+ * Weighted composite (0–100) for ranking (owner, 2026-12-04: rank by win rate): win rate
+ * (sample-adjusted) 50, copy return 15, weekly consistency 12, pace 8, edge 7, recovery 5,
+ * diversification 3.
  */
 export function compositeScore(m: TraderMetrics): number {
   const total = Object.values(scoreParts(m)).reduce((a, b) => a + b, 0);

@@ -642,7 +642,7 @@ export const SCORING_GROUPS: Group[] = [
         kind: "number",
         name: "minResolved",
         label: "Settled bets",
-        help: "Soft check, with the events below: enough settled bets in the window to judge.",
+        help: "Hard check, with the events below: enough settled bets in the window to judge. Accounts with fewer can't qualify.",
         unit: "number",
         min: 1,
         step: 5,

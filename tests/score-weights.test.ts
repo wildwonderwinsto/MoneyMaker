@@ -1,6 +1,7 @@
 /**
- * The 0–100 ranking score (owner rework, 2026-12-03): copy return 30, weekly consistency
- * 25, pace 15, edge 15, recovery 10, diversification 5. It only ranks; it never gates.
+ * The 0–100 ranking score (owner, 2026-12-04): win rate (sample-adjusted) 50, copy return
+ * 15, weekly consistency 12, pace 8, edge 7, recovery 5, diversification 3. It only ranks;
+ * it never gates.
  */
 import { describe, expect, it } from "vitest";
 
@@ -12,7 +13,9 @@ import {
   recoveryPart,
   scoreParts,
   shrunkProfitableWeeks,
+  winRatePart,
 } from "@/lib/scoring/score";
+import { wilsonLowerBound } from "@/lib/scoring/stats";
 
 import { steadyGrinder } from "./fixtures/traders";
 
@@ -22,6 +25,7 @@ const withM = (over: Partial<TraderMetrics>): TraderMetrics => ({ ...base, ...ov
 describe("compositeScore", () => {
   it("approaches 100 for a trader at the top of every part", () => {
     const top = withM({
+      winRateLow: 0.9,
       copyRoiShrunk: 0.3,
       profitableWeeks12: 12,
       activeWeeks12: 12,
@@ -34,9 +38,10 @@ describe("compositeScore", () => {
     expect(compositeScore(top)).toBeGreaterThan(95);
   });
 
-  it("weights copy 30, consistency 25, pace 15, edge 15, recovery 10, diversification 5", () => {
+  it("weights win rate 50, copy 15, consistency 12, pace 8, edge 7, recovery 5, diversification 3", () => {
     const maxed = scoreParts(
       withM({
+        winRateLow: 1,
         copyRoiShrunk: 1,
         profitableWeeks12: 1000,
         activeWeeks12: 1000,
@@ -47,17 +52,41 @@ describe("compositeScore", () => {
         top3Share: 0,
       }),
     );
-    expect(maxed.copy).toBeCloseTo(30);
-    expect(maxed.consistency).toBeCloseTo(25, 0);
-    expect(maxed.pace).toBeCloseTo(15);
-    expect(maxed.edge).toBeCloseTo(15);
-    expect(maxed.recovery).toBeCloseTo(10);
-    expect(maxed.diversification).toBeCloseTo(5);
+    expect(maxed.winRate).toBeCloseTo(50);
+    expect(maxed.copy).toBeCloseTo(15);
+    expect(maxed.consistency).toBeCloseTo(12, 0);
+    expect(maxed.pace).toBeCloseTo(8);
+    expect(maxed.edge).toBeCloseTo(7);
+    expect(maxed.recovery).toBeCloseTo(5);
+    expect(maxed.diversification).toBeCloseTo(3);
   });
 
   it("an unmeasured copy return scores 0, below a measured one", () => {
     expect(scoreParts(withM({ copyRoiShrunk: null })).copy).toBe(0);
-    expect(scoreParts(withM({ copyRoiShrunk: 0.05 })).copy).toBeCloseTo(10);
+    expect(scoreParts(withM({ copyRoiShrunk: 0.05 })).copy).toBeCloseTo(5);
+  });
+
+  it("ranks the higher win rate first, even against a better copy return", () => {
+    const winner = withM({ winRateLow: wilsonLowerBound(160, 200), copyRoiShrunk: 0.02 });
+    const coinFlip = withM({ winRateLow: wilsonLowerBound(110, 200), copyRoiShrunk: 0.15 });
+    expect(compositeScore(winner)).toBeGreaterThan(compositeScore(coinFlip));
+  });
+
+  it("a few lucky bets don't outrank a long record", () => {
+    const lucky = winRatePart({ winRate: 1, winRateLow: wilsonLowerBound(8, 8), nResolved: 8 });
+    const steady = winRatePart({
+      winRate: 0.75,
+      winRateLow: wilsonLowerBound(300, 400),
+      nResolved: 400,
+    });
+    expect(steady).toBeGreaterThan(lucky);
+  });
+
+  it("falls back to the raw win rate for metrics stored before winRateLow", () => {
+    const old = { winRate: 0.75, winRateLow: undefined as unknown as null, nResolved: 400 };
+    expect(winRatePart(old)).toBeCloseTo(
+      winRatePart({ winRate: 0.75, winRateLow: wilsonLowerBound(300, 400), nResolved: 400 }),
+    );
   });
 
   it("puts the more active of two otherwise equal traders first", () => {
@@ -70,7 +99,7 @@ describe("compositeScore", () => {
     const scores = [0.01, 0.05, 0.1].map((c) =>
       compositeScore(withM({ copyRoiShrunk: c, profitableWeeks12: 7, activeWeeks12: 10 })),
     );
-    expect(scores[2] - scores[0]).toBeGreaterThan(15);
+    expect(scores[2] - scores[0]).toBeGreaterThan(8);
   });
 });
 
