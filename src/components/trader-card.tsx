@@ -90,7 +90,9 @@ export function TraderCard({
               </span>
             </Stat>
             <Stat label="Consistency">
-              {m.profitableWeeks12 ?? 0}/{m.activeWeeks12 ?? 0} weeks green
+              {m.profitableBetsPct != null
+                ? `${pct(m.profitableBetsPct, 0)} of bets won`
+                : `${m.profitableWeeks12 ?? 0}/${m.activeWeeks12 ?? 0} weeks green`}
               <span className="text-muted-foreground block text-xs font-normal">
                 biggest win {pct(m.topMarketShare, 0)} of profit
               </span>

@@ -12,7 +12,7 @@ import {
   recencyFactor,
   recoveryPart,
   scoreParts,
-  shrunkProfitableWeeks,
+  shrunkConsistency,
   winRatePart,
 } from "@/lib/scoring/score";
 import { wilsonLowerBound } from "@/lib/scoring/stats";
@@ -27,8 +27,8 @@ describe("compositeScore", () => {
     const top = withM({
       winRateLow: 0.9,
       copyRoiShrunk: 0.3,
-      profitableWeeks12: 12,
-      activeWeeks12: 12,
+      profitableBets: 60,
+      finishedBets: 60,
       copyableBuys30d: 60,
       daysSinceTrade: 0.5,
       zSkill: 5,
@@ -43,8 +43,8 @@ describe("compositeScore", () => {
       withM({
         winRateLow: 1,
         copyRoiShrunk: 1,
-        profitableWeeks12: 1000,
-        activeWeeks12: 1000,
+        profitableBets: 1000,
+        finishedBets: 1000,
         copyableBuys30d: 1000,
         daysSinceTrade: 0,
         zSkill: 100,
@@ -97,17 +97,21 @@ describe("compositeScore", () => {
 
   it("spreads qualified-looking traders out instead of bunching them", () => {
     const scores = [0.01, 0.05, 0.1].map((c) =>
-      compositeScore(withM({ copyRoiShrunk: c, profitableWeeks12: 7, activeWeeks12: 10 })),
+      compositeScore(withM({ copyRoiShrunk: c, profitableBets: 35, finishedBets: 50 })),
     );
     expect(scores[2] - scores[0]).toBeGreaterThan(8);
   });
 });
 
 describe("parts", () => {
-  it("profitable weeks are shrunk: 10 of 12 beats 3 of 3", () => {
-    expect(shrunkProfitableWeeks({ profitableWeeks12: 10, activeWeeks12: 12 })).toBeGreaterThan(
-      shrunkProfitableWeeks({ profitableWeeks12: 3, activeWeeks12: 3 }),
+  it("consistency is profitable bets, shrunk: 80 of 100 beats 4 of 4", () => {
+    expect(shrunkConsistency({ profitableBets: 80, finishedBets: 100 })).toBeGreaterThan(
+      shrunkConsistency({ profitableBets: 4, finishedBets: 4 }),
     );
+  });
+
+  it("consistency falls back to profitable weeks for metrics stored before bets were counted", () => {
+    expect(shrunkConsistency({ profitableWeeks12: 10, activeWeeks12: 12 })).toBeCloseTo(12 / 16);
   });
 
   it("recency: full at ≤ 2 days, half at 5, none at 7 or never", () => {

@@ -4,6 +4,7 @@
  */
 import type { ScoreCheck } from "@/lib/db/schema";
 import type { TraderMetrics } from "@/lib/scoring/metrics";
+import { shrunkConsistency } from "@/lib/scoring/score";
 
 const DAY_MS = 86_400_000;
 
@@ -65,8 +66,7 @@ export function matchesPace(m: Partial<TraderMetrics> | null, pace: PaceKey): bo
   return (m.tradesPerWeek ?? 0) >= 3 && (m.activeWeeks4 ?? 0) >= 3;
 }
 
-const consistency = (m: Partial<TraderMetrics> | null) =>
-  ((m?.profitableWeeks12 ?? 0) + 2) / ((m?.activeWeeks12 ?? 0) + 4);
+const consistency = (m: Partial<TraderMetrics> | null) => shrunkConsistency(m ?? {});
 
 export function sortRows<T extends ViewRow>(rows: T[], sort: SortKey): T[] {
   const key: Record<SortKey, (r: T) => number> = {

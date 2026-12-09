@@ -586,26 +586,9 @@ export const SCORING_GROUPS: Group[] = [
   },
   {
     id: "consistency",
-    title: "Makes money most weeks",
+    title: "Makes money over time",
     description: "Stage 1: from their daily profit series. Recent and steady beats one big month.",
     fields: [
-      days(
-        "minActiveWeeks12",
-        "Active weeks needed (of the last 12)",
-        "Part of the weekly check: enough active weeks to judge them on.",
-        1,
-        12,
-      ),
-      {
-        kind: "number",
-        name: "minProfitableWeeksPct",
-        label: "Profitable weeks",
-        help: "Soft check: share of their active weeks that made money.",
-        unit: "pct",
-        min: 0,
-        max: 100,
-        step: 5,
-      },
       days(
         "windowDays",
         "Look-back window (days)",
@@ -673,6 +656,16 @@ export const SCORING_GROUPS: Group[] = [
         min: 0,
         max: 100,
         step: 1,
+      },
+      {
+        kind: "number",
+        name: "minProfitableBetsPct",
+        label: "Profitable bets",
+        help: "Hard check: share of their finished bets over the window that made money (sold at a profit or won). Below this disqualifies.",
+        unit: "pct",
+        min: 0,
+        max: 100,
+        step: 5,
       },
       {
         kind: "number",

@@ -62,20 +62,20 @@ describe("sortRows", () => {
     row("a", 80, 1, {
       copyRoiShrunk: 0.02,
       copyableBuys30d: 10,
-      profitableWeeks12: 6,
-      activeWeeks12: 12,
+      profitableBets: 30,
+      finishedBets: 60,
     }),
     row("b", 60, 5, {
       copyRoiShrunk: 0.1,
       copyableBuys30d: 40,
-      profitableWeeks12: 11,
-      activeWeeks12: 12,
+      profitableBets: 50,
+      finishedBets: 60,
     }),
     row("c", 70, 3, {
       copyRoiShrunk: null,
       copyableBuys30d: 20,
-      profitableWeeks12: 3,
-      activeWeeks12: 3,
+      profitableBets: 8,
+      finishedBets: 10,
     }),
   ];
   const ids = (sort: Parameters<typeof sortRows>[1]) => sortRows(rows, sort).map((r) => r.id);

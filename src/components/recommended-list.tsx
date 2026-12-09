@@ -204,7 +204,9 @@ export function RecommendedList({
       )}
 
       <details className="text-muted-foreground text-sm">
-        <summary className="hover:text-foreground cursor-pointer">How this is worked out</summary>
+        <summary className="hover:text-foreground cursor-pointer">
+          How this is worked out, and how accurate it has been
+        </summary>
         <div className="mt-2 max-w-3xl space-y-2">
           <p>
             For each trader, the daily run replays their recent trades as if copied a couple of
@@ -224,9 +226,15 @@ export function RecommendedList({
             the money.
           </p>
           <p>
-            It is a forecast from past trades, not a promise: past edge can fade, and traders who
-            bet on the same markets win and lose together, so the real spread is wider than shown.
-            Stake and limits come from Settings (How much to bet, Safety limits).
+            The forecasts are checked against history (<code>npm run backtest</code>): for each of
+            the 9 months before today&apos;s traders were picked, the tab was rebuilt from what was
+            known then and compared with what the next 30 days brought. Only about half of a
+            trader&apos;s past edge lasted, and results spread 1.5× wider than the raw formula said,
+            so both corrections are built in. Tested on months it wasn&apos;t fitted on, it then
+            forecast 61% of traders up (60% were) and $9,212 profit ($9,066 came). It is still
+            better at the total than at picking one trader over another: spreading over several
+            traders is what kept the set up in 8 of 9 months. Stake and limits come from Settings
+            (How much to bet, Safety limits).
           </p>
         </div>
       </details>

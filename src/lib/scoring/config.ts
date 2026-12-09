@@ -32,10 +32,6 @@ export const ScoringConfigSchema = z
     minActiveWeeks4: z.number().int().min(0).max(4).default(3),
     /** Days with a trade in the last 30. */
     minActiveDays30: z.number().int().min(0).max(30).default(8),
-    /** Of the last 12 weeks, weeks with at least one trade (the consistency sample). */
-    minActiveWeeks12: z.number().int().min(1).max(12).default(6),
-    /** Share of those active weeks that made money. */
-    minProfitableWeeksPct: z.number().min(0).max(1).default(0.6),
     /** Net profit over `windowDays` ÷ the worst drawdown inside it. */
     minRecoveryFactor: z.number().min(0).default(1.5),
 
@@ -43,6 +39,11 @@ export const ScoringConfigSchema = z
     /** The look-back window for Stage 1's long-range numbers and all of Stage 2. */
     windowDays: z.number().int().min(30).max(365).default(90),
     minResolved: z.number().int().min(1).default(30),
+    /**
+     * Hard: share of finished bets over the window that made money (owner, 2026-12-09:
+     * consistency is per bet, not P&L per week).
+     */
+    minProfitableBetsPct: z.number().min(0).max(1).default(0.6),
     minEvents: z.number().int().min(1).default(15),
     /** ROI shrinkage strength: roiShrunk = roi * n / (n + k). */
     roiShrinkK: z.number().min(0).max(1000).default(30),

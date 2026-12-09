@@ -50,7 +50,7 @@ const PCT_CHECKS = new Set([
   "win_rate",
   "top_market",
   "top3_markets",
-  "weekly",
+  "profitable_bets",
   "both_sides",
   "copyable_share",
   "copy_return",
@@ -261,9 +261,17 @@ async function TraderDetail({ params }: { params: PageProps<"/traders/[wallet]">
               hint={`${m.activeDays30} of the last 30 days · ${m.activeWeeks4} of 4 weeks · last trade ${m.lastTradeAt ? timeAgo(new Date(m.lastTradeAt * 1000)) : "unknown"}`}
             />
             <StatTile
-              label="Profitable weeks"
-              value={`${m.profitableWeeks12} / ${m.activeWeeks12}`}
-              hint="active weeks of the last 12 that made money"
+              label="Profitable bets"
+              value={
+                m.profitableBetsPct == null
+                  ? `${m.profitableWeeks12} / ${m.activeWeeks12} wks`
+                  : pct(m.profitableBetsPct, 0)
+              }
+              hint={
+                m.profitableBetsPct == null
+                  ? "profitable weeks (bets are counted at the next daily run)"
+                  : `${m.profitableBets} of ${m.finishedBets} finished bets made money (last ${cfg.windowDays} days)`
+              }
             />
             <StatTile
               label={`If copied ${copiedLate(m.copyDelaySeconds, cfg.copyDelaySeconds)}`}

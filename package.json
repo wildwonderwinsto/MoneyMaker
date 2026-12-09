@@ -20,6 +20,7 @@
     "db:migrate": "node --env-file-if-exists=.env --import tsx src/scripts/migrate.ts",
     "db:studio": "drizzle-kit studio",
     "job": "node --env-file-if-exists=.env --import tsx src/scripts/job.ts",
+    "backtest": "node --env-file-if-exists=.env --import tsx src/scripts/backtest-recommend.ts",
     "smoke:polymarket": "node --env-file-if-exists=.env --import tsx src/scripts/smoke-polymarket.ts"
   },
   "dependencies": {

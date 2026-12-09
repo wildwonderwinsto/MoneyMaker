@@ -99,18 +99,6 @@ export function buildChecks(m: TraderMetrics, cfg: ScoringConfig): ScoreCheck[] 
       display: m.pnlWindow === null ? "no data" : usd(m.pnlWindow, { sign: true }),
     }),
     check({
-      code: "weekly",
-      stage: 1,
-      hard: false,
-      label: `Profitable in ≥ ${pct(cfg.minProfitableWeeksPct)} of active weeks (at least ${cfg.minActiveWeeks12} active of the last 12)`,
-      value: m.profitableWeeksPct,
-      threshold: cfg.minProfitableWeeksPct,
-      ok:
-        m.activeWeeks12 >= cfg.minActiveWeeks12 &&
-        atLeast(m.profitableWeeksPct, cfg.minProfitableWeeksPct),
-      display: `${m.profitableWeeks12} of ${m.activeWeeks12} weeks`,
-    }),
-    check({
       code: "recovery",
       stage: 1,
       hard: false,
@@ -131,6 +119,19 @@ export function buildChecks(m: TraderMetrics, cfg: ScoringConfig): ScoreCheck[] 
       threshold: cfg.minResolved,
       ok: m.nResolved >= cfg.minResolved && m.nEvents >= cfg.minEvents,
       display: `${m.nResolved} bets / ${m.nEvents} events`,
+    }),
+    check({
+      code: "profitable_bets",
+      stage: 2,
+      hard: true,
+      label: `Made money on ≥ ${pct(cfg.minProfitableBetsPct)} of finished bets (last ${cfg.windowDays} days)`,
+      value: m.profitableBetsPct,
+      threshold: cfg.minProfitableBetsPct,
+      ok: atLeast(m.profitableBetsPct, cfg.minProfitableBetsPct),
+      display:
+        m.profitableBetsPct === null
+          ? "no data"
+          : `${m.profitableBets} of ${m.finishedBets} bets (${pct(m.profitableBetsPct)})`,
     }),
     check({
       code: "roi",
@@ -275,11 +276,19 @@ export function recoveryPart(recoveryFactor: number | null): number {
   return clamp(Math.log1p(Math.max(0, recoveryFactor ?? 0)) / Math.log(11));
 }
 
-/** Profitable weeks shrunk toward 50% for few weeks: (wins + 2) / (weeks + 4). */
-export function shrunkProfitableWeeks(
-  m: Pick<TraderMetrics, "profitableWeeks12" | "activeWeeks12">,
+/**
+ * Consistency: share of finished bets that made money, shrunk toward 50% for few bets:
+ * (profitable + 2) / (bets + 4). Metrics stored before the per-bet count fall back to
+ * profitable weeks.
+ */
+export function shrunkConsistency(
+  m: Partial<
+    Pick<TraderMetrics, "profitableBets" | "finishedBets" | "profitableWeeks12" | "activeWeeks12">
+  >,
 ) {
-  return (m.profitableWeeks12 + 2) / (m.activeWeeks12 + 4);
+  if (m.finishedBets != null && m.profitableBets != null)
+    return (m.profitableBets + 2) / (m.finishedBets + 4);
+  return ((m.profitableWeeks12 ?? 0) + 2) / ((m.activeWeeks12 ?? 0) + 4);
 }
 
 /** 1 when the last trade is ≤ 2 days old, 0.5 at 5 days, 0 at 7 days or never. */
@@ -309,7 +318,7 @@ export function scoreParts(m: TraderMetrics) {
   return {
     winRate: 50 * winRatePart(m),
     copy: 15 * clamp((m.copyRoiShrunk ?? 0) / 0.15),
-    consistency: 12 * shrunkProfitableWeeks(m),
+    consistency: 12 * shrunkConsistency(m),
     pace: 8 * clamp(m.copyableBuys30d / 30) * recencyFactor(m.daysSinceTrade),
     edge: 7 * clamp((m.zSkill ?? 0) / 3),
     recovery: 5 * recoveryPart(m.recoveryWindow),

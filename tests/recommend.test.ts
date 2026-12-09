@@ -1,7 +1,14 @@
 /** Who to follow (src/lib/recommend.ts). */
 import { describe, expect, it } from "vitest";
 
-import { planTrader, recommend, stakePerBet, type Candidate } from "@/lib/recommend";
+import {
+  DEFAULT_MODEL,
+  planTrader as planWith,
+  RAW_MODEL,
+  recommend as recommendWith,
+  stakePerBet,
+  type Candidate,
+} from "@/lib/recommend";
 
 const cfg = {
   sizingMode: "proportional" as const,
@@ -12,6 +19,12 @@ const cfg = {
   maxTraderExposurePct: 0.3,
 };
 const Z = 2;
+
+// The formula itself, without the backtest's corrections, and the old 80% bar.
+const planTrader = (c: Candidate, equity: number, s: typeof cfg, z: number) =>
+  planWith(c, equity, s, z, RAW_MODEL);
+const recommend = (cs: Candidate[], equity: number, s: typeof cfg, z: number, bar = 0.8) =>
+  recommendWith(cs, equity, s, z, bar, RAW_MODEL);
 
 /** A trader whose replay averaged `mean` with standard error `se` over `nEff` bets. */
 function trader(
@@ -117,5 +130,14 @@ describe("recommend", () => {
 
     // A lower bar lets the flipper back in.
     expect(recommend([flipper, steady], 1000, cfg, Z, 0.5).picks).toHaveLength(2);
+  });
+
+  it("applies the backtest's corrections by default: less edge, wider spread", () => {
+    const c = trader("a", 0.1);
+    const raw = planWith(c, 1000, cfg, Z, RAW_MODEL).plan!;
+    const fitted = planWith(c, 1000, cfg, Z).plan!;
+    expect(fitted.expectedProfit).toBeCloseTo(raw.expectedProfit * DEFAULT_MODEL.edgeKeep);
+    expect(fitted.profitSd).toBeCloseTo(raw.profitSd * DEFAULT_MODEL.sdScale);
+    expect(fitted.chanceUp).toBeLessThan(raw.chanceUp);
   });
 });

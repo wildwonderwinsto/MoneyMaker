@@ -289,12 +289,18 @@ export function copyRoiStats(replays: CopyReplay[]): CopyRoiStats | null {
   const valid = replays.filter(
     (r) => r.delayedPrice > 0 && r.delayedPrice < 0.99 && (r.weight ?? 1) > 0,
   );
-  if (valid.length === 0) return null;
-  const w = valid.map((r) => r.weight ?? 1);
-  const ret = valid.map((r) => (r.exitValue - r.delayedPrice) / r.delayedPrice);
+  return weightedReturnStats(
+    valid.map((r) => (r.exitValue - r.delayedPrice) / r.delayedPrice),
+    valid.map((r) => r.weight ?? 1),
+  );
+}
+
+/** copyRoiStats over plain returns and weights (the backtest uses it on leaders' own bets). */
+export function weightedReturnStats(ret: number[], w: number[]): CopyRoiStats | null {
+  if (ret.length === 0) return null;
   const total = w.reduce((a, b) => a + b, 0);
   const m = w.reduce((a, wi, i) => a + wi * ret[i], 0) / total;
-  const n = valid.length;
+  const n = ret.length;
   const sq = w.reduce((a, wi, i) => a + wi * wi * (ret[i] - m) ** 2, 0);
   return {
     mean: m,
@@ -348,6 +354,11 @@ export interface TraderMetrics extends PaceMetrics {
   nResolved: number;
   nEvents: number;
   nClosed: number;
+  /** Finished bets with money in (cost > 0) over the window, and how many made money. */
+  finishedBets: number;
+  profitableBets: number;
+  /** profitableBets ÷ finishedBets; null with none. */
+  profitableBetsPct: number | null;
   totalCost: number;
   totalPnl: number;
   roi: number | null;
@@ -424,6 +435,9 @@ export function computeMetrics(input: MetricsInput, cfg: ScoringConfig): TraderM
   const totalPnl = closed.reduce((a, p) => a + p.realizedPnl, 0);
   const roi = totalCost > 0 ? totalPnl / totalCost : null;
   const nClosed = closed.length;
+  // A sold-for-profit bet counts as profitable, an unredeemed loser (marked at 0) as a loss.
+  const finishedBets = closed.filter((p) => cost(p) > 0);
+  const profitableBets = finishedBets.filter((p) => p.realizedPnl > 0).length;
   const skill = skillZ(resolved, cfg);
   const conc = concentration(closed);
 
@@ -453,6 +467,9 @@ export function computeMetrics(input: MetricsInput, cfg: ScoringConfig): TraderM
     nResolved: resolved.length,
     nEvents: new Set(resolved.map((p) => p.eventId ?? p.conditionId)).size,
     nClosed,
+    finishedBets: finishedBets.length,
+    profitableBets,
+    profitableBetsPct: finishedBets.length ? profitableBets / finishedBets.length : null,
     totalCost,
     totalPnl,
     roi,

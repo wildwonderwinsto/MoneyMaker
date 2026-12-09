@@ -39,8 +39,33 @@ export type SkipReason = "not_replayed" | "no_edge" | "inactive" | "too_risky" |
 
 /** Bad month: the 30-day result beaten 9 times in 10 (10th percentile, z = 1.2816). */
 const BAD_MONTH_Z = 1.2816;
-export const DEFAULT_MIN_CHANCE_UP = 0.8;
-export const CHANCE_UP_CHOICES = [0.7, 0.8, 0.9] as const;
+/**
+ * Backtested (2026-12-09, 9 clean months, leave-one-month-out): with honest chances few
+ * traders top 70%, and a stricter bar cut profit without making up-months more common;
+ * spreading over several traders is what kept the set up (8 of 9 months at 60%).
+ */
+export const DEFAULT_MIN_CHANCE_UP = 0.6;
+
+/**
+ * Corrections measured by the walk-forward backtest (npm run backtest): how much of a
+ * trader's past edge carried into the next 30 days, and how much wider the real spread of
+ * results was than the formula's. Without them the tab promised about twice the profit that
+ * came and "96% up" months that were up 71% of the time.
+ */
+export interface ForecastModel {
+  /** Share of the measured edge expected to last (1 = all of it). */
+  edgeKeep: number;
+  /** Multiplier on the profit's standard deviation (1 = the formula's). */
+  sdScale: number;
+}
+export const RAW_MODEL: ForecastModel = { edgeKeep: 1, sdScale: 1 };
+/**
+ * Fitted on 166 trader-months (9 months before today's traders were picked, 121 traders):
+ * 51% of the measured edge lasted, and results spread 1.5× wider than the formula said.
+ * Out of sample it forecast 61% up vs. 60% actual and $9,212 profit vs. $9,066.
+ */
+export const DEFAULT_MODEL: ForecastModel = { edgeKeep: 0.51, sdScale: 1.5 };
+export const CHANCE_UP_CHOICES = [0.5, 0.6, 0.65, 0.7] as const;
 
 export interface TraderPlan {
   wallet: string;
@@ -51,6 +76,8 @@ export interface TraderPlan {
   betsPer30d: number;
   daysOpen: number;
   stakeUsd: number;
+  /** Share of each bet's stake the per-trader limit lets through (1 = all). */
+  fill: number;
   /** Money this trader's copies keep tied up at a time. */
   capitalUsd: number;
   /** Expected profit over the next 30 days. */
@@ -105,6 +132,7 @@ export function planTrader(
   equity: number,
   cfg: Sizing,
   copyLossZ: number,
+  model: ForecastModel = DEFAULT_MODEL,
 ): { plan: TraderPlan | null; reason: SkipReason | null } {
   const m = c.metrics;
   const mean = m?.copyRoi ?? null;
@@ -114,7 +142,8 @@ export function planTrader(
     return { plan: null, reason: "not_replayed" };
   }
   const shrink = nEff / (nEff + 10);
-  const r = m?.copyRoiShrunk ?? mean * shrink;
+  const measured = m?.copyRoiShrunk ?? mean * shrink;
+  const r = measured * model.edgeKeep;
   const se = Math.max((upper - mean) / copyLossZ, 1e-9);
 
   const bets = Math.max(0, m?.copyableBuys30d ?? 0);
@@ -131,7 +160,7 @@ export function planTrader(
   const doubtVar = (dollars * se * shrink) ** 2;
 
   const expectedProfit = r * dollars;
-  const profitSd = Math.sqrt(luckVar + doubtVar);
+  const profitSd = model.sdScale * Math.sqrt(luckVar + doubtVar);
   const plan: TraderPlan = {
     wallet: c.wallet,
     expectedReturn: r,
@@ -139,6 +168,7 @@ export function planTrader(
     betsPer30d: bets,
     daysOpen,
     stakeUsd: stake,
+    fill,
     capitalUsd: Math.min(need, cap),
     expectedProfit,
     profitSd,
@@ -158,11 +188,12 @@ export function recommend(
   cfg: Sizing,
   copyLossZ: number,
   minChanceUp = DEFAULT_MIN_CHANCE_UP,
+  model: ForecastModel = DEFAULT_MODEL,
 ): Recommendation {
   const skipped: Recommendation["skipped"] = [];
   const ready: TraderPlan[] = [];
   for (const c of candidates) {
-    const { plan, reason } = planTrader(c, equity, cfg, copyLossZ);
+    const { plan, reason } = planTrader(c, equity, cfg, copyLossZ, model);
     if (reason || !plan) skipped.push({ wallet: c.wallet, reason: reason ?? "not_replayed", plan });
     else if (plan.chanceUp < minChanceUp)
       skipped.push({ wallet: c.wallet, reason: "too_risky", plan });
