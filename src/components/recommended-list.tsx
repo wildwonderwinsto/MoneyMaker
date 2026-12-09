@@ -113,8 +113,8 @@ export function RecommendedList({
     <div className="space-y-4">
       {rec.picks.length === 0 ? (
         <EmptyState title="Nobody to recommend yet" icon={Calculator}>
-          No trader in Discover or Following has a copy replay that&apos;s expected to make money. The
-          daily run measures new traders; check back after it.
+          No trader in Discover or Following has a copy replay that&apos;s expected to make money.
+          The daily run measures new traders; check back after it.
         </EmptyState>
       ) : (
         <>
