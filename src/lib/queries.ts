@@ -24,6 +24,7 @@ import {
   appSettings,
   blockedWallets,
   equitySnapshots,
+  forecastLog,
   follows,
   jobRuns,
   markets,
@@ -38,7 +39,7 @@ import {
 import { resultRows } from "@/lib/lease";
 import { groupSignals, summarize } from "@/lib/live";
 import { hashRows, memoSlot, reuseUnlessChanged } from "@/lib/page-cache";
-import { recommend } from "@/lib/recommend";
+import { currentRecommendation, summarize as summarizeForward } from "@/lib/forward-log";
 import { getRiskConfig, getScoringConfig } from "@/lib/settings";
 
 import type { FunnelReport } from "@/lib/jobs/score";
@@ -72,6 +73,7 @@ export async function getTraderList(opts: { tab: TraderTab; category?: string; l
       primaryCategory: traderScores.primaryCategory,
       computedAt: traderScores.computedAt,
       following: follows.enabled,
+      weight: follows.weight,
       followedAt: follows.createdAt,
       unfollowedAt: follows.unfollowedAt,
     })
@@ -108,19 +110,21 @@ export async function getTraderCounts(category?: string) {
  * The best set of traders to follow with the paper account's money (src/lib/recommend.ts),
  * from everyone in Discover or Following, plus those traders' rows for display.
  */
-export async function getRecommendation(minChanceUp?: number) {
-  const db = getDb();
-  const account = await ensureDefaultAccount(db);
-  const [state, risk, scoring, discover, following] = await Promise.all([
-    loadAccountState(db, account.id),
-    getRiskConfig(db),
-    getScoringConfig(db),
+export async function getRecommendation() {
+  const [{ rec }, discover, following, forward] = await Promise.all([
+    currentRecommendation(getDb()),
     getTraderList({ tab: "discover" }),
     getTraderList({ tab: "following" }),
+    getForwardLog(),
   ]);
   const rows = new Map([...discover, ...following].map((t) => [t.wallet, t]));
-  const rec = recommend([...rows.values()], state.equity, risk, scoring.copyLossZ, minChanceUp);
-  return { rec, rows };
+  return { rec, rows, forward };
+}
+
+/** The Recommended tab's forward log: every saved forecast, newest first, and its record. */
+export async function getForwardLog() {
+  const rows = await getDb().select().from(forecastLog).orderBy(desc(forecastLog.madeAt));
+  return { rows, summary: summarizeForward(rows) };
 }
 
 /** The last daily run's funnel report (null before the first screening run). */

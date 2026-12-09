@@ -6,6 +6,8 @@
  *                                         # today's funnel on new wallets, in a throwaway in-memory
  *                                         # database: reads settings and the blocklist, writes nothing
  *   npm run job -- discover               # discovery only (prints the pool size)
+ *   npm run job -- forward                # Recommended tab's forward log only: grade what's due,
+ *                                         # save this week's forecast (the daily run does both)
  *   npm run job -- follow <wallet>        # follow a trader (paper copy)
  *   npm run job -- tick                   # run one copy-engine tick locally
  */
@@ -22,6 +24,7 @@ import * as schema from "@/lib/db/schema";
 import { appSettings, blockedWallets, follows, traderScores, traders } from "@/lib/db/schema";
 import { dailyJob } from "@/lib/jobs/daily";
 import { DEFAULT_DISCOVER, discoverCandidates } from "@/lib/jobs/discover";
+import { runForwardLog } from "@/lib/jobs/forward";
 import { DEFAULT_SCORE, funnelLine, screenWallets } from "@/lib/jobs/score";
 import { runJob, succeededRecently } from "@/lib/jobs/util";
 import { getScoringConfig } from "@/lib/settings";
@@ -120,6 +123,14 @@ async function main() {
       }
       await runJob(db, "daily", (log) => dailyJob(db, cfg, { discover: discoverOpts }, log));
       break;
+    case "forward":
+      // On its own, a failure fails the command (inside the daily run it doesn't).
+      await runJob(db, "forward", async (log) => {
+        const r = await runForwardLog(db, new Date(), log);
+        if ("error" in r) throw new Error(r.error);
+        return r;
+      });
+      break;
     case "follow": {
       const wallet = positionals[1]?.toLowerCase();
       if (!wallet || !/^0x[0-9a-f]{40}$/.test(wallet)) throw new Error("Usage: follow <0x wallet>");
@@ -135,7 +146,9 @@ async function main() {
       console.log(JSON.stringify(await runTick(db), null, 2));
       break;
     default:
-      console.error("Usage: npm run job -- <daily|screen --dry|discover|follow|tick> [options]");
+      console.error(
+        "Usage: npm run job -- <daily|screen --dry|discover|forward|follow|tick> [options]",
+      );
       process.exitCode = 1;
   }
 }

@@ -463,6 +463,66 @@ export const jobRuns = pgTable(
 ).enableRLS();
 
 // ---------------------------------------------------------------------------
+// Forward log of the Recommended tab (owner, 2026-12-09): its forecast is saved once a week
+// and graded against what really happened, so its accuracy is measured on the future, not
+// just on history (src/lib/forward-log.ts).
+// ---------------------------------------------------------------------------
+
+/** One recommended trader as logged: enough to grade the forecast without today's data. */
+export interface ForecastPick {
+  wallet: string;
+  weight: number;
+  /** Stake per bet at weight 1. */
+  stakeUsd: number;
+  expectedProfit: number;
+  profitSd: number;
+  chanceUp: number;
+}
+
+/** What a logged pick's next 30 days really brought. */
+export interface ForecastPickResult {
+  wallet: string;
+  /** Copyable bets opened in the 30 days. */
+  bets: number;
+  /** Stake-weighted return per dollar, after the copy drag. */
+  ret: number;
+  /** Of those bets, how many were still open when graded (marked at the last price). */
+  open: number;
+  /** Profit at the logged weight and stake. */
+  profit: number;
+  /** Where the bets came from: stored positions, or fetched for grading. */
+  source: "stored" | "fetched" | "missing";
+}
+
+export const forecastLog = pgTable(
+  "forecast_log",
+  {
+    id: serial().primaryKey(),
+    madeAt: createdAt(),
+    /** End of the 30 days forecast. */
+    dueAt: tsz().notNull(),
+    equity: doublePrecision().notNull(),
+    expectedProfit: doublePrecision().notNull(),
+    /** The set's spread (what the bad and good months are measured in). */
+    profitSd: doublePrecision().notNull(),
+    chanceUp: doublePrecision().notNull(),
+    /** 1 month in 10 should end below this, and 1 in 10 above `goodMonth`. */
+    badMonth: doublePrecision().notNull(),
+    goodMonth: doublePrecision().notNull(),
+    picks: jsonb().$type<ForecastPick[]>().notNull(),
+    /** The forecast model and copy filter used, so grading measures the same thing. */
+    model: jsonb().$type<Record<string, number>>().notNull(),
+    copyFilter: jsonb()
+      .$type<{ minUsd: number; minPrice: number; maxPrice: number; skipInPlay: boolean }>()
+      .notNull(),
+    gradedAt: tsz(),
+    actualProfit: doublePrecision(),
+    results: jsonb().$type<ForecastPickResult[]>(),
+  },
+  (t) => [index().on(t.madeAt)],
+).enableRLS();
+
+// ---------------------------------------------------------------------------
 // Personal bets (owner, 2026-11-26): hand-placed paper bets, apart from the copy engine.
 // Their own tables so the engine, Start over's account reset and the copy account's
 // numbers never see them. Several portfolios, each with its own balance.

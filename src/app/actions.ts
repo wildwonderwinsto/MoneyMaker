@@ -23,6 +23,7 @@ import { usd } from "@/lib/format";
 import { allowAttempt, clearAttempts, limiterKey } from "@/lib/rate-limit";
 import { ScoringConfigSchema } from "@/lib/scoring/config";
 import { purgeWallets } from "@/lib/jobs/lifecycle";
+import { getRecommendation } from "@/lib/queries";
 import { getRiskConfig, SCORING_KEY, writeSettingIfUnchanged } from "@/lib/settings";
 import { startOver } from "@/lib/start-over";
 
@@ -147,6 +148,41 @@ export async function setWeightAction(wallet: string, weight: number): Promise<A
     const value = z.number().min(0).max(5).parse(weight);
     await getDb().update(follows).set({ weight: value }).where(eq(follows.wallet, w));
     return `Weight set to ${value}×`;
+  });
+}
+
+/**
+ * Follow the Recommended tab's set at its suggested weights. Worked out again here from the
+ * database (the page's numbers are never trusted). Traders already followed only get their
+ * weight changed; nobody is paused or removed.
+ */
+export async function applyRecommendationAction(): Promise<ActionResult> {
+  return adminOnly(async () => {
+    const { rec, rows } = await getRecommendation();
+    if (rec.picks.length === 0) throw new Error("Nobody to recommend right now");
+    let added = 0;
+    await getDb().transaction(async (tx) => {
+      for (const p of rec.picks) {
+        if (rows.get(p.wallet)?.following === true) {
+          await tx.update(follows).set({ weight: p.weight }).where(eq(follows.wallet, p.wallet));
+          continue;
+        }
+        // Same as Follow: start fresh from now, lift any block, stop the unfollow clock.
+        await tx.delete(cursors).where(eq(cursors.wallet, p.wallet));
+        await tx.delete(blockedWallets).where(eq(blockedWallets.wallet, p.wallet));
+        await tx
+          .insert(follows)
+          .values({ wallet: p.wallet, enabled: true, unfollowedAt: null, weight: p.weight })
+          .onConflictDoUpdate({
+            target: follows.wallet,
+            set: { enabled: true, unfollowedAt: null, weight: p.weight },
+          });
+        added++;
+      }
+    });
+    await notifyEngine();
+    const n = rec.picks.length;
+    return `Weights set for ${n} trader${n === 1 ? "" : "s"}${added ? `, ${added} newly followed` : ""}`;
   });
 }
 

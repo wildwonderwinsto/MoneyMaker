@@ -4,7 +4,10 @@ import { describe, expect, it } from "vitest";
 import {
   calibration,
   compareMeans,
+  fitCorrelationDetail,
   fitModel,
+  fitProbit,
+  quantile,
   outcomeAfter,
   snapshotAt,
   spearman,
@@ -112,6 +115,41 @@ describe("fitModel", () => {
 
   it("never claims more edge than was measured", () => {
     expect(fitModel([{ expected: 10, sd: 5, actual: 100 }]).edgeKeep).toBe(1);
+  });
+});
+
+describe("fitting the ranges", () => {
+  it("quantile interpolates between sorted values", () => {
+    expect(quantile([5, 1, 3], 0.5)).toBe(3);
+    expect(quantile([0, 10], 0.9)).toBeCloseTo(9);
+    expect(quantile([], 0.9)).toBe(0);
+  });
+
+  it("fitProbit recovers how sure a ratio makes an outcome", () => {
+    // P(up) = Φ(2x) at x = ±0.5 → 84% / 16%.
+    const rows = [
+      ...Array.from({ length: 84 }, () => ({ x: 0.5, up: true })),
+      ...Array.from({ length: 16 }, () => ({ x: 0.5, up: false })),
+      ...Array.from({ length: 16 }, () => ({ x: -0.5, up: true })),
+      ...Array.from({ length: 84 }, () => ({ x: -0.5, up: false })),
+    ];
+    expect(fitProbit(rows)).toBeCloseTo(1.99, 1);
+  });
+
+  it("fitCorrelation finds the ρ that makes misses one spread on average", () => {
+    // Two traders with swing 1 each: Var(ρ) = 2 + 2ρ. Misses of √3 need ρ = 0.5.
+    const sets = Array.from({ length: 10 }, (_, i) => ({
+      miss: (i % 2 ? 1 : -1) * Math.sqrt(3),
+      sds: [1, 1],
+    }));
+    expect(fitCorrelationDetail(sets).rho).toBeCloseTo(0.5, 5);
+    // Misses beyond even ρ = 1 (Var 4): ρ stays 1 and the shortfall is reported.
+    const wild = sets.map((x) => ({ ...x, miss: x.miss * 2 }));
+    const d = fitCorrelationDetail(wild);
+    expect(d.rho).toBe(1);
+    expect(d.short).toBeCloseTo(Math.sqrt(3));
+    // Misses smaller than independent traders' spread: ρ = 0.
+    expect(fitCorrelationDetail(sets.map((x) => ({ ...x, miss: 0.1 }))).rho).toBe(0);
   });
 });
 

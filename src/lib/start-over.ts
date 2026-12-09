@@ -21,6 +21,8 @@ export const WIPED_TABLES = [
   "cursors",
   "equity_snapshots",
   "follows",
+  // The Recommended tab's forward log: its track record starts again too.
+  "forecast_log",
   "job_runs",
   "leaderboard_snapshots",
   "markets",

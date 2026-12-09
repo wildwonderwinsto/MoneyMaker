@@ -115,7 +115,7 @@ export async function upsertPositions(db: Db, rows: (typeof traderPositions.$inf
   }
 }
 
-function positionRow(p: Position): typeof traderPositions.$inferInsert {
+export function positionRow(p: Position): typeof traderPositions.$inferInsert {
   // total_size counts bought shares only: it is 0 (not null) when they came from a split.
   // Then the shares still held are the best known lower bound, unless the position is
   // CLOSED: its leftover dust says nothing about what was paid. Otherwise cost is unknown.

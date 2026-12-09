@@ -20,7 +20,6 @@ import {
   getTraderList,
   type TraderTab,
 } from "@/lib/queries";
-import { CHANCE_UP_CHOICES, DEFAULT_MIN_CHANCE_UP } from "@/lib/recommend";
 import { getScoringConfig } from "@/lib/settings";
 import {
   matchesPace,
@@ -60,8 +59,6 @@ interface View {
   pace: PaceKey;
   /** Only traders the last daily run found (Discover). */
   fresh: boolean;
-  /** Recommended: least chance of being up after 30 days, per trader. */
-  sure: number;
 }
 
 /** Every choice lives in the URL, so a chosen tab survives a filter change. */
@@ -71,8 +68,6 @@ function href(v: View) {
   if (v.sort !== "score") sp.set("sort", v.sort);
   if (v.pace !== "any") sp.set("pace", v.pace);
   if (v.fresh && v.tab === "discover") sp.set("new", "1");
-  if (v.tab === "recommended" && v.sure !== DEFAULT_MIN_CHANCE_UP)
-    sp.set("sure", String(Math.round(v.sure * 100)));
   return `/traders?${sp}`;
 }
 
@@ -104,9 +99,6 @@ async function TraderGrid({
     sort: parseSort(sp.sort),
     pace: parsePace(sp.pace),
     fresh: tab === "discover" && sp.new === "1",
-    sure:
-      CHANCE_UP_CHOICES.find((c) => Math.round(c * 100) === Number(sp.sure)) ??
-      DEFAULT_MIN_CHANCE_UP,
   };
 
   const [counts, funnel, cfg, list, copies, recommendation] = await Promise.all([
@@ -115,7 +107,7 @@ async function TraderGrid({
     getScoringConfig(getDb()),
     tab === "recommended" ? Promise.resolve([]) : getTraderList({ tab, category: inCategory }),
     tab === "following" ? getCopyResults() : Promise.resolve(null),
-    tab === "recommended" ? getRecommendation(view.sure) : Promise.resolve(null),
+    tab === "recommended" ? getRecommendation() : Promise.resolve(null),
   ]);
   const isNew = (t: (typeof list)[number]) =>
     !!funnel && !!t.surfacedAt && t.surfacedAt >= funnel.startedAt;
@@ -234,28 +226,14 @@ async function TraderGrid({
             ` · auto-removal is ${cfg.purgeMode === "report" ? "in report-only mode" : "off"} (Settings)`}
         </p>
 
-        {tab === "recommended" && (
-          <div className="flex flex-wrap items-center gap-1" role="tablist" aria-label="Safety">
-            <span className="text-muted-foreground mr-1 text-xs">
-              Only traders this likely to be up after 30 days
-            </span>
-            {CHANCE_UP_CHOICES.map((c) => (
-              <NavTab
-                key={c}
-                group="sure"
-                href={href({ ...view, sure: c })}
-                selected={c === view.sure}
-                {...smallChip}
-              >
-                {Math.round(c * 100)}%+
-              </NavTab>
-            ))}
-          </div>
-        )}
-
         <PendingArea>
           {recommendation ? (
-            <RecommendedList rec={recommendation.rec} rows={recommendation.rows} admin={admin} />
+            <RecommendedList
+              rec={recommendation.rec}
+              rows={recommendation.rows}
+              forward={recommendation.forward}
+              admin={admin}
+            />
           ) : shown.length === 0 ? (
             <EmptyState title="No traders here" icon={SearchX}>
               {tab === "following"

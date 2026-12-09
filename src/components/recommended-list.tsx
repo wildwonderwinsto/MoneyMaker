@@ -2,21 +2,26 @@
 import { Calculator } from "lucide-react";
 import Link from "next/link";
 
+import { ApplyRecommendationButton } from "@/components/apply-recommendation-button";
 import { Avatar, EmptyState, Signed, StatTile } from "@/components/common";
 import { FollowButton } from "@/components/follow-button";
+import { ForwardLog } from "@/components/forward-log";
 import { LockedAction } from "@/components/locked-action";
 import { Card } from "@/components/ui/card";
 import { pct, traderName, usd } from "@/lib/format";
+import type { ForecastLogRow, ForwardSummary } from "@/lib/forward-log";
 import type { TraderListItem } from "@/lib/queries";
 import type { Recommendation, SkipReason, TraderPlan } from "@/lib/recommend";
 
 const REASONS: Record<SkipReason, string> = {
-  not_replayed: "not enough copy replays to estimate",
+  not_measured: "not enough finished bets to measure",
   no_edge: "copies aren't expected to make money",
   inactive: "no copyable bets in the last 30 days",
-  too_risky: "too likely to be down after a month",
-  no_money: "the money went to better traders",
+  too_big: "bets too big for your per-trader limit even at 0.1×",
+  no_room: "not enough money: traders making more per dollar tied up came first",
 };
+
+const weight = (w: number) => `${w.toFixed(1)}×`;
 
 function Status({ t }: { t: TraderListItem | undefined }) {
   if (t?.following === true)
@@ -73,18 +78,28 @@ function PickRow({
             <Status t={t} />
           </div>
         </Link>
-        <dl className="grid grid-cols-3 gap-x-5 gap-y-1 text-sm sm:grid-cols-6">
-          <Num label="Up after 30d">{pct(p.chanceUp, 0)}</Num>
+        <dl className="grid grid-cols-3 gap-x-5 gap-y-1 text-sm sm:grid-cols-7">
+          <Num label="Weight">
+            {weight(p.weight)}
+            {t?.following === true && t.weight != null && Math.abs(t.weight - p.weight) >= 0.05 && (
+              <span className="text-muted-foreground text-xs"> (now {weight(t.weight)})</span>
+            )}
+          </Num>
+          <Num label="Per $ copied">
+            <Signed value={p.edge}>{pct(p.edge, 1, { sign: true })}</Signed>
+          </Num>
           <Num label="Expected / 30d">
             <Signed value={p.expectedProfit}>{usd(p.expectedProfit, { sign: true })}</Signed>
           </Num>
+          <Num label="Up after 30d">{pct(p.chanceUp, 0)}</Num>
           <Num label="Bad month">
             <Signed value={p.badMonth}>{usd(p.badMonth, { sign: true })}</Signed>
           </Num>
-          <Num label="Per $ copied">
-            <Signed value={p.expectedReturn}>{pct(p.expectedReturn, 1, { sign: true })}</Signed>
+          <Num label="Record trusted">
+            <span title={p.source === "year" ? "Own bets, last 12 months" : "Copy replay"}>
+              {pct(p.trust, 0)}
+            </span>
           </Num>
-          <Num label="Bets / 30d">{p.betsPer30d}</Num>
           <Num label="Money tied up">{usd(p.capitalUsd)}</Num>
         </dl>
         <div className="ml-auto">
@@ -102,10 +117,12 @@ function PickRow({
 export function RecommendedList({
   rec,
   rows,
+  forward,
   admin,
 }: {
   rec: Recommendation;
   rows: Map<string, TraderListItem>;
+  forward: { rows: ForecastLogRow[]; summary: ForwardSummary };
   admin: boolean;
 }) {
   const picked = new Set(rec.picks.map((p) => p.wallet));
@@ -117,9 +134,8 @@ export function RecommendedList({
     <div className="space-y-4">
       {rec.picks.length === 0 ? (
         <EmptyState title="Nobody to recommend yet" icon={Calculator}>
-          No trader in Discover or Following is at least {pct(rec.minChanceUp, 0)} likely to be up
-          after 30 days of copying. Lower the bar above, or check back after the daily run measures
-          more traders.
+          No trader in Discover or Following is expected to make money when copied. Check back after
+          the daily run measures more traders.
         </EmptyState>
       ) : (
         <>
@@ -128,18 +144,13 @@ export function RecommendedList({
               label="Expected profit, 30 days"
               value={usd(rec.expectedProfit, { sign: true })}
               tone={rec.expectedProfit > 0 ? "gain" : undefined}
-              hint={`± ${usd(rec.profitSd)} (one standard deviation)`}
+              hint="the traders' numbers added up"
             />
+            <StatTile label="Chance you're up" value={pct(rec.chanceUp, 0)} hint="after 30 days" />
             <StatTile
-              label="Chance you're up"
-              value={pct(rec.chanceUp, 0)}
-              hint="after 30 days, if the traders are independent"
-            />
-            <StatTile
-              label="Bad month (1 in 10)"
-              value={usd(rec.badMonth, { sign: true })}
-              tone={rec.badMonth < 0 ? "loss" : "gain"}
-              hint="9 months in 10 should end better than this"
+              label="Likely range (8 in 10)"
+              value={`${usd(rec.badMonth, { sign: true })} … ${usd(rec.goodMonth, { sign: true })}`}
+              hint="1 month in 10 ends below, 1 in 10 above"
             />
             <StatTile
               label="Money tied up"
@@ -152,6 +163,8 @@ export function RecommendedList({
               hint={toFollow > 0 ? `${toFollow} not followed yet` : "you follow them all"}
             />
           </div>
+
+          {admin && <ApplyRecommendationButton count={rec.picks.length} />}
 
           <div className="space-y-2">
             {rec.picks.map((p, i) => (
@@ -173,12 +186,7 @@ export function RecommendedList({
                     {t ? traderName(t) : s.wallet}
                   </Link>
                   : {REASONS[s.reason]}
-                  {s.plan && s.reason === "too_risky" && (
-                    <> ({pct(s.plan.chanceUp, 0)} chance of being up)</>
-                  )}
-                  {s.plan && s.reason !== "not_replayed" && s.reason !== "too_risky" && (
-                    <> ({pct(s.plan.expectedReturn, 1, { sign: true })} per $ copied)</>
-                  )}
+                  {s.plan && <> ({pct(s.plan.edge, 1, { sign: true })} per $ copied)</>}
                 </li>
               );
             })}
@@ -203,38 +211,53 @@ export function RecommendedList({
         </p>
       )}
 
+      <ForwardLog rows={forward.rows} summary={forward.summary} />
+
       <details className="text-muted-foreground text-sm">
         <summary className="hover:text-foreground cursor-pointer">
           How this is worked out, and how accurate it has been
         </summary>
         <div className="mt-2 max-w-3xl space-y-2">
           <p>
-            For each trader, the daily run replays their recent trades as if copied a couple of
-            minutes late, with fees. <b>Per $ copied</b> is that replay&apos;s average return,
-            pulled toward 0 when there are few trades, so a short lucky streak counts for little.{" "}
-            <b>Up after 30d</b> is how likely copying that trader alone leaves you ahead after a
-            month. It counts both how much their bets swing and how sure we are of their edge, so
-            someone betting big on coin flips with a small edge scores low even when their average
-            is good. Only traders at or above the bar you pick are recommended. <b>Bad month</b> is
-            the 1-in-10 worst 30 days.
+            <b>Per $ copied</b> is what each dollar copied from a trader is expected to make over
+            the next 30 days. It starts from their own finished bets over the last 12 months (or a
+            replay of their trades copied a couple of minutes late when that record is too short),
+            less what copying late with fees costs. Then every trader is pulled toward the
+            group&apos;s average, more so the shorter or wilder their record (empirical Bayes).{" "}
+            <b>Record trusted</b> is how much of the estimate is their own record rather than the
+            average, so a short lucky streak counts for little. Only about a quarter of a
+            trader&apos;s past edge has lasted into the next month, and the numbers here allow for
+            that.
           </p>
           <p>
-            <b>Expected / 30d</b> = per $ copied × your stake per bet × their copyable bets in the
-            last 30 days. <b>Money tied up</b> = stake × bets a day × days a bet stays open, up to
-            your per-trader limit. Your equity is the budget: traders are taken in order of expected
-            profit per dollar tied up until it runs out, which gives the most expected profit for
-            the money.
+            Everyone whose edge is above 0 and who still bets is in the set, as far as the money
+            goes: when there isn&apos;t enough to give each at least 0.1×, the ones expected to make
+            the least per dollar tied up are left out first. <b>Weight</b> is how big to copy them:
+            inversely proportional to how much their month swings (risk parity), averaging 1×,
+            within your per-trader limit, 5× and your equity. Steady earners get more, coin-flippers
+            less, so no one trader can sink the month. <b>Expected / 30d</b> = per $ copied × stake
+            × weight × their copyable bets in the last 30 days.
           </p>
           <p>
-            The forecasts are checked against history (<code>npm run backtest</code>): for each of
-            the 9 months before today&apos;s traders were picked, the tab was rebuilt from what was
-            known then and compared with what the next 30 days brought. Only about half of a
-            trader&apos;s past edge lasted, and results spread 1.5× wider than the raw formula said,
-            so both corrections are built in. Tested on months it wasn&apos;t fitted on, it then
-            forecast 61% of traders up (60% were) and $9,212 profit ($9,066 came). It is still
-            better at the total than at picking one trader over another: spreading over several
-            traders is what kept the set up in 8 of 9 months. Stake and limits come from Settings
-            (How much to bet, Safety limits).
+            Months aren&apos;t bell-shaped: most are modest, a few are huge. So the chances and
+            ranges aren&apos;t read off a bell curve. Each is fitted to how often real months landed
+            there in the backtest: <b>Bad month</b> is one that 1 trader-month in 10 really fell
+            below, and the set&apos;s likely range is one that 8 months in 10 really ended inside.
+          </p>
+          <p>
+            Checked against history (<code>npm run backtest</code>): for each of the 20 months
+            before today&apos;s traders were picked, the set was rebuilt from what was known then,
+            with every correction fitted on the other months only, and compared with what the next
+            30 days brought, counting only the bets the cash could really have paid for. On a $1,000
+            account it made <b>+$2,581</b>, up in 13 of 20 months, worst month −$263. Copying
+            everyone with an edge at 1× made +$763, and betting more on the highest estimates
+            (half-Kelly) made +$895. Most of the extra came in a few big months: the set beat
+            copying everyone in only 9 of 20. Its chance of being up was forecast at 65% and 72% of
+            months were up; 11% of months fell below the bad month and 22% beat the good one (about
+            10% each is right; 4 of 18 is within chance). Money tied up runs about 5× a simple stake
+            × bets × days estimate, because a few long-dated bets hold money for months; the weights
+            allow for that. Past results don&apos;t guarantee future ones, which is why the track
+            record above keeps checking. Stake and limits come from Settings.
           </p>
         </div>
       </details>

@@ -8,6 +8,7 @@ import type { ScoringConfig } from "@/lib/scoring/config";
 
 import { cleanupStorage } from "./backfill";
 import { DEFAULT_DISCOVER, discoverCandidates, type DiscoverOptions } from "./discover";
+import { runForwardLog } from "./forward";
 import { runPurge } from "./lifecycle";
 import { DEFAULT_ROTATION, pickDailyWallets } from "./rotation";
 import { DEFAULT_SCORE, funnelLine, screenWallets } from "./score";
@@ -81,6 +82,8 @@ export async function dailyJob(
     );
   }
   log(`funnel: ${funnelLine(screen.funnel)}`);
+  // After screening, so the forecast uses today's numbers. Never fails the run.
+  const forward = await step("forward log", () => runForwardLog(db, new Date(), log));
   const cleaned = await cleanupStorage(db, cfg.failCooldownDays);
   log(
     `removed ${cleaned.markets} orphan markets, ${cleaned.trades} old trades, ${cleaned.snapshots} old leaderboard rows, ${cleaned.cooled} expired cooldown rows`,
@@ -100,6 +103,7 @@ export async function dailyJob(
       fresh: rotation.fresh.length,
     },
     funnel: screen.funnel,
+    forward,
     cleaned,
   };
 }

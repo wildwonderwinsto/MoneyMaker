@@ -400,6 +400,54 @@ export interface TraderMetrics extends PaceMetrics {
   nCopyReplays: number;
   /** When the copy fields were measured (epoch seconds); null = never replayed. */
   copyReplayedAt: number | null;
+  // Long record (the Recommended tab's edge estimate)
+  /**
+   * Stake-weighted return per dollar of their own finished, copyable bets over the last
+   * LONG_RECORD_DAYS (no copy delay or fees taken off), with its standard error and Kish
+   * effective sample size. Null under LONG_RECORD_MIN_BETS bets.
+   */
+  longEdge?: number | null;
+  longEdgeSe?: number | null;
+  longEdgeNEff?: number | null;
+  longBets?: number;
+}
+
+/**
+ * The record the Recommended tab weighs. Backtested (2026-12-09): a year of a trader's own
+ * bets predicted the next month better than the last 60 days did.
+ */
+export const LONG_RECORD_DAYS = 365;
+export const LONG_RECORD_MIN_BETS = 20;
+
+/** Long-record edge from their own finished, copyable bets opened since `since`. */
+export function longRecord(
+  positions: PositionRecord[],
+  since: number,
+  filter: CopyFilter,
+  known: (p: PositionRecord) => boolean = () => true,
+): Pick<TraderMetrics, "longEdge" | "longEdgeSe" | "longEdgeNEff" | "longBets"> {
+  const bets = positions.filter(
+    (p) =>
+      p.closed &&
+      cost(p) > 0 &&
+      p.firstEntryAt !== null &&
+      p.firstEntryAt >= since &&
+      known(p) &&
+      isCopyablePosition(p, filter),
+  );
+  const stats =
+    bets.length >= LONG_RECORD_MIN_BETS
+      ? weightedReturnStats(
+          bets.map((p) => p.realizedPnl / cost(p)),
+          bets.map(cost),
+        )
+      : null;
+  return {
+    longEdge: stats?.mean ?? null,
+    longEdgeSe: stats?.se ?? null,
+    longEdgeNEff: stats?.nEff ?? null,
+    longBets: bets.length,
+  };
 }
 
 export interface MetricsInput {
@@ -501,5 +549,6 @@ export function computeMetrics(input: MetricsInput, cfg: ScoringConfig): TraderM
     copyOpenReplays: replays?.filter((r) => r.open).length ?? 0,
     nCopyReplays: replays?.length ?? 0,
     copyReplayedAt: replays ? now : null,
+    ...longRecord(positions, now - LONG_RECORD_DAYS * DAY, input.copyFilter),
   };
 }

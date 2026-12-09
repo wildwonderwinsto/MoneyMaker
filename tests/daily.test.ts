@@ -170,10 +170,32 @@ describe("daily job health", () => {
       string,
       { seconds: number; requests: number; rateLimited: number }
     >;
-    expect(Object.keys(timings ?? {}).sort()).toEqual(["discovery", "purge", "screening"]);
+    expect(Object.keys(timings ?? {}).sort()).toEqual([
+      "discovery",
+      "forward log",
+      "purge",
+      "screening",
+    ]);
     expect(timings.screening.requests).toBe(1);
     expect(timings.discovery.requests).toBe(0);
     expect(timings.screening.rateLimited).toBe(0);
+  });
+
+  it("saves the Recommended tab's forecast after screening, and reports it", async () => {
+    const order: string[] = [];
+    vi.mocked(score.screenWallets).mockImplementation(async () => {
+      order.push("screen");
+      return screened();
+    });
+    const stats = await runJob(db, "daily", (log) => {
+      return dailyJob(db, cfg, opts, (m) => {
+        if (m.startsWith("forward log:")) order.push("forward");
+        log(m);
+      });
+    });
+    expect(order).toEqual(["screen", "forward"]);
+    // Nobody in Discover or followed: nothing to forecast, and the run still succeeds.
+    expect(stats.forward).toMatchObject({ logged: false, graded: 0 });
   });
 
   it("a shrunken run (--limit 5, --per-board) doesn't count as today's run", async () => {

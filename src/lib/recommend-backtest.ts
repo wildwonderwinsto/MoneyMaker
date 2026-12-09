@@ -10,11 +10,14 @@
  */
 import {
   isCopyablePosition,
+  LONG_RECORD_DAYS,
+  longRecord,
   weightedReturnStats,
   type CopyFilter,
   type PositionRecord,
   type TraderMetrics,
 } from "@/lib/scoring/metrics";
+import { setSd } from "@/lib/recommend";
 import { median, normalCdf } from "@/lib/scoring/stats";
 
 const DAY = 86_400;
@@ -89,6 +92,11 @@ export function snapshotAt(
     finishedBets: window.length,
     profitableBets: profitable,
     profitableBetsPct: window.length ? profitable / window.length : null,
+    // The year-long record, as the daily run measures it (no drag: the recommender takes it).
+    ...longRecord(positions, t - LONG_RECORD_DAYS * DAY, o.filter, (p) => {
+      const at = settledAt(p);
+      return at !== null && at < t && p.firstEntryAt !== null && p.firstEntryAt < t;
+    }),
   };
 }
 
@@ -99,6 +107,60 @@ export interface Outcome {
   ret: number;
   /** Of those bets, how many are still open (marked, not final). */
   open: number;
+}
+
+/**
+ * When each copyable bet opened in [t, t + horizon) held money: from its first entry until
+ * it settled (or `now`, still open). The backtest uses these for the cash a set really
+ * needed, which a median-days estimate can understate when bets bunch up.
+ */
+export function betIntervals(
+  positions: PositionRecord[],
+  t: number,
+  horizonDays: number,
+  filter: CopyFilter,
+  now: number,
+): Array<[number, number]> {
+  return positions
+    .filter(
+      (p) =>
+        p.firstEntryAt !== null &&
+        p.firstEntryAt >= t &&
+        p.firstEntryAt < t + horizonDays * DAY &&
+        costOf(p) > 0 &&
+        isCopyablePosition(p, filter),
+    )
+    .map((p): [number, number] => {
+      const end = p.closed ? (settledAt(p) ?? now) : now;
+      return [p.firstEntryAt!, Math.max(p.firstEntryAt!, end)];
+    });
+}
+
+/**
+ * The most money tied up at once by copying each wallet's bets at `stake` × its weight:
+ * a sweep over open and close times (a bet's money is free again the moment it settles).
+ */
+export function peakCapital(
+  intervals: Map<string, Array<[number, number]>>,
+  weights: Map<string, number>,
+  stake: number,
+): number {
+  const events: Array<[number, number]> = [];
+  for (const [wallet, w] of weights) {
+    if (w <= 0) continue;
+    for (const [a, b] of intervals.get(wallet) ?? []) {
+      events.push([a, w * stake], [b, -w * stake]);
+    }
+  }
+  // Money coming back before money going out at the same moment.
+  events.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+  let open = 0;
+  let peak = 0;
+  for (const [, d] of events) {
+    open += d;
+    peak = Math.max(peak, open);
+  }
+  return peak;
 }
 
 /** What copying the bets opened in [t, t + horizon) returned, as known today. */
@@ -276,15 +338,63 @@ export function fitModel(rows: FitRow[]): { edgeKeep: number; sdScale: number; k
   const sumE = rows.reduce((a, r) => a + r.expected, 0);
   const sumA = rows.reduce((a, r) => a + r.actual, 0);
   const edgeKeep = sumE > 0 ? Math.min(1, Math.max(0.05, sumA / sumE)) : 1;
+  const k = fitProbit(
+    rows.map((r) => ({ x: r.sd > 0 ? r.expected / r.sd : 0, up: r.actual > 0 })),
+    2,
+  );
+  return { edgeKeep, sdScale: edgeKeep / k, k };
+}
+
+/** k maximising the likelihood of P(up) = Φ(k·x), by grid search over (0, max]. */
+export function fitProbit(rows: Array<{ x: number; up: boolean }>, max = 5): number {
   let best = { k: 1, ll: -Infinity };
-  for (let k = 0.02; k <= 2.0001; k += 0.01) {
+  for (let k = 0.02; k <= max + 1e-9; k += 0.01) {
     let ll = 0;
     for (const r of rows) {
-      const z = r.sd > 0 ? r.expected / r.sd : 0;
-      const p = Math.min(1 - 1e-6, Math.max(1e-6, normalCdf(k * z)));
-      ll += r.actual > 0 ? Math.log(p) : Math.log(1 - p);
+      const p = Math.min(1 - 1e-6, Math.max(1e-6, normalCdf(k * r.x)));
+      ll += r.up ? Math.log(p) : Math.log(1 - p);
     }
     if (ll > best.ll) best = { k, ll };
   }
-  return { edgeKeep, sdScale: edgeKeep / best.k, k: best.k };
+  return best.k;
+}
+
+/** The q-th quantile of `xs` (linear between order statistics); 0 for none. */
+export function quantile(xs: number[], q: number): number {
+  if (xs.length === 0) return 0;
+  const s = [...xs].sort((a, b) => a - b);
+  const i = q * (s.length - 1);
+  const lo = Math.floor(i);
+  const hi = Math.ceil(i);
+  return s[lo] + (s[hi] - s[lo]) * (i - lo);
+}
+
+/**
+ * The correlation ρ between traders' months that makes the sets' misses, in their standard
+ * deviations, average one: mean of miss² ÷ Var(ρ) = 1 (method of moments, by bisection;
+ * Var(ρ) rises with ρ). Clamped to [0, 1]; `short` > 1 says even ρ = 1 left the misses that
+ * many times wider than forecast (then the traders' own swings are underestimated).
+ */
+export function fitCorrelation(sets: Array<{ miss: number; sds: number[] }>): number {
+  return fitCorrelationDetail(sets).rho;
+}
+
+export function fitCorrelationDetail(sets: Array<{ miss: number; sds: number[] }>): {
+  rho: number;
+  short: number;
+} {
+  const usable = sets.filter((s) => s.sds.some((x) => x > 0));
+  if (usable.length === 0) return { rho: 0, short: 1 };
+  const meanZ2 = (rho: number) =>
+    usable.reduce((a, s) => a + s.miss ** 2 / setSd(s.sds, rho) ** 2, 0) / usable.length;
+  if (meanZ2(0) <= 1) return { rho: 0, short: 1 };
+  if (meanZ2(1) >= 1) return { rho: 1, short: Math.sqrt(meanZ2(1)) };
+  let lo = 0;
+  let hi = 1;
+  for (let i = 0; i < 60; i++) {
+    const mid = (lo + hi) / 2;
+    if (meanZ2(mid) > 1) lo = mid;
+    else hi = mid;
+  }
+  return { rho: (lo + hi) / 2, short: 1 };
 }

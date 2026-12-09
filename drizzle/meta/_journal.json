@@ -155,6 +155,13 @@
       "when": 1796360376299,
       "tag": "0021_drop_tiers_and_backtest",
       "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1796859741900,
+      "tag": "0022_forecast_log",
+      "breakpoints": true
     }
   ]
 }
