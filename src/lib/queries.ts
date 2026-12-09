@@ -38,6 +38,7 @@ import {
 import { resultRows } from "@/lib/lease";
 import { groupSignals, summarize } from "@/lib/live";
 import { hashRows, memoSlot, reuseUnlessChanged } from "@/lib/page-cache";
+import { recommend } from "@/lib/recommend";
 import { getRiskConfig, getScoringConfig } from "@/lib/settings";
 
 import type { FunnelReport } from "@/lib/jobs/score";
@@ -103,16 +104,36 @@ export async function getTraderCounts(category?: string) {
   return { discover: row?.discover ?? 0, following: row?.following ?? 0 };
 }
 
+/**
+ * The best set of traders to follow with the paper account's money (src/lib/recommend.ts),
+ * from everyone in Discover or Following, plus those traders' rows for display.
+ */
+export async function getRecommendation() {
+  const db = getDb();
+  const account = await ensureDefaultAccount(db);
+  const [state, risk, scoring, discover, following] = await Promise.all([
+    loadAccountState(db, account.id),
+    getRiskConfig(db),
+    getScoringConfig(db),
+    getTraderList({ tab: "discover" }),
+    getTraderList({ tab: "following" }),
+  ]);
+  const rows = new Map([...discover, ...following].map((t) => [t.wallet, t]));
+  const rec = recommend([...rows.values()], state.equity, risk, scoring.copyLossZ);
+  return { rec, rows };
+}
+
 /** The last daily run's funnel report (null before the first screening run). */
 export async function getLastFunnel() {
   const [run] = await getDb()
-    .select({ stats: jobRuns.stats, at: jobRuns.finishedAt })
+    .select({ stats: jobRuns.stats, at: jobRuns.finishedAt, startedAt: jobRuns.startedAt })
     .from(jobRuns)
     .where(and(eq(jobRuns.job, "daily"), eq(jobRuns.status, "ok")))
     .orderBy(desc(jobRuns.startedAt))
     .limit(1);
   const funnel = (run?.stats as { funnel?: FunnelReport } | null)?.funnel;
-  return funnel && run?.at ? { funnel, at: run.at } : null;
+  // Traders surfaced at or after startedAt are the ones this run found.
+  return funnel && run?.at ? { funnel, at: run.at, startedAt: run.startedAt } : null;
 }
 
 /** Copy P&L per leader (realized + open marked to the latest price). */
