@@ -14,6 +14,7 @@ const REASONS: Record<SkipReason, string> = {
   not_replayed: "not enough copy replays to estimate",
   no_edge: "copies aren't expected to make money",
   inactive: "no copyable bets in the last 30 days",
+  too_risky: "too likely to be down after a month",
   no_money: "the money went to better traders",
 };
 
@@ -72,14 +73,17 @@ function PickRow({
             <Status t={t} />
           </div>
         </Link>
-        <dl className="grid grid-cols-3 gap-x-5 gap-y-1 text-sm sm:grid-cols-5">
+        <dl className="grid grid-cols-3 gap-x-5 gap-y-1 text-sm sm:grid-cols-6">
+          <Num label="Up after 30d">{pct(p.chanceUp, 0)}</Num>
           <Num label="Expected / 30d">
             <Signed value={p.expectedProfit}>{usd(p.expectedProfit, { sign: true })}</Signed>
+          </Num>
+          <Num label="Bad month">
+            <Signed value={p.badMonth}>{usd(p.badMonth, { sign: true })}</Signed>
           </Num>
           <Num label="Per $ copied">
             <Signed value={p.expectedReturn}>{pct(p.expectedReturn, 1, { sign: true })}</Signed>
           </Num>
-          <Num label="Chance of edge">{pct(p.chanceProfitable, 0)}</Num>
           <Num label="Bets / 30d">{p.betsPer30d}</Num>
           <Num label="Money tied up">{usd(p.capitalUsd)}</Num>
         </dl>
@@ -113,12 +117,13 @@ export function RecommendedList({
     <div className="space-y-4">
       {rec.picks.length === 0 ? (
         <EmptyState title="Nobody to recommend yet" icon={Calculator}>
-          No trader in Discover or Following has a copy replay that&apos;s expected to make money.
-          The daily run measures new traders; check back after it.
+          No trader in Discover or Following is at least {pct(rec.minChanceUp, 0)} likely to be up
+          after 30 days of copying. Lower the bar above, or check back after the daily run measures
+          more traders.
         </EmptyState>
       ) : (
         <>
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
             <StatTile
               label="Expected profit, 30 days"
               value={usd(rec.expectedProfit, { sign: true })}
@@ -129,6 +134,12 @@ export function RecommendedList({
               label="Chance you're up"
               value={pct(rec.chanceUp, 0)}
               hint="after 30 days, if the traders are independent"
+            />
+            <StatTile
+              label="Bad month (1 in 10)"
+              value={usd(rec.badMonth, { sign: true })}
+              tone={rec.badMonth < 0 ? "loss" : "gain"}
+              hint="9 months in 10 should end better than this"
             />
             <StatTile
               label="Money tied up"
@@ -162,7 +173,10 @@ export function RecommendedList({
                     {t ? traderName(t) : s.wallet}
                   </Link>
                   : {REASONS[s.reason]}
-                  {s.plan && s.reason !== "not_replayed" && (
+                  {s.plan && s.reason === "too_risky" && (
+                    <> ({pct(s.plan.chanceUp, 0)} chance of being up)</>
+                  )}
+                  {s.plan && s.reason !== "not_replayed" && s.reason !== "too_risky" && (
                     <> ({pct(s.plan.expectedReturn, 1, { sign: true })} per $ copied)</>
                   )}
                 </li>
@@ -196,8 +210,11 @@ export function RecommendedList({
             For each trader, the daily run replays their recent trades as if copied a couple of
             minutes late, with fees. <b>Per $ copied</b> is that replay&apos;s average return,
             pulled toward 0 when there are few trades, so a short lucky streak counts for little.{" "}
-            <b>Chance of edge</b> is how likely the true return is above 0 given the replay&apos;s
-            spread.
+            <b>Up after 30d</b> is how likely copying that trader alone leaves you ahead after a
+            month. It counts both how much their bets swing and how sure we are of their edge, so
+            someone betting big on coin flips with a small edge scores low even when their average
+            is good. Only traders at or above the bar you pick are recommended. <b>Bad month</b> is
+            the 1-in-10 worst 30 days.
           </p>
           <p>
             <b>Expected / 30d</b> = per $ copied × your stake per bet × their copyable bets in the

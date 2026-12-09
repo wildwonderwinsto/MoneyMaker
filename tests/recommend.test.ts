@@ -91,9 +91,31 @@ describe("recommend", () => {
 
   it("is more sure of a set of strong traders than of one shaky one", () => {
     const strong = recommend([trader("a", 0.1), trader("b", 0.1)], 1000, cfg, Z);
-    const shaky = recommend([trader("c", 0.03, { se: 0.05, nEff: 20 })], 1000, cfg, Z);
+    const shaky = recommend([trader("c", 0.03, { se: 0.05, nEff: 20 })], 1000, cfg, Z, 0);
     expect(strong.chanceUp).toBeGreaterThan(shaky.chanceUp);
     expect(shaky.chanceUp).toBeGreaterThan(0.5);
     expect(recommend([], 1000, cfg, Z).chanceUp).toBe(0);
+  });
+
+  it("leaves out a coin-flipper whose average is good but who is often down after a month", () => {
+    // ~45¢ bets swing about ±110% each: 40 replays at +10% average → SE ≈ 1.1 / √40.
+    const flipper = trader("flipper", 0.1, { se: 1.1 / Math.sqrt(40), nEff: 40, bets: 40 });
+    // ~85¢ favourites swing about ±30%: a smaller average, far steadier.
+    const steady = trader("steady", 0.05, { se: 0.3 / Math.sqrt(100), nEff: 100, bets: 60 });
+
+    const { plan } = planTrader(flipper, 1000, cfg, Z);
+    expect(plan!.expectedProfit).toBeGreaterThan(0);
+    expect(plan!.chanceUp).toBeLessThan(0.7);
+    expect(plan!.badMonth).toBeLessThan(0);
+
+    const rec = recommend([flipper, steady], 1000, cfg, Z);
+    expect(rec.picks.map((p) => p.wallet)).toEqual(["steady"]);
+    expect(rec.skipped).toContainEqual(
+      expect.objectContaining({ wallet: "flipper", reason: "too_risky" }),
+    );
+    expect(rec.chanceUp).toBeGreaterThanOrEqual(0.8);
+
+    // A lower bar lets the flipper back in.
+    expect(recommend([flipper, steady], 1000, cfg, Z, 0.5).picks).toHaveLength(2);
   });
 });

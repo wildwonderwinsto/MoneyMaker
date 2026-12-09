@@ -12,6 +12,11 @@
  *   per-trader limit.
  * - Expected 30-day profit = r × dollars copied; per dollar tied up that is r × 30 / days open.
  *
+ * - Chance up = P(copying this trader alone is ahead after 30 days) = Φ(expected / SD), where
+ *   the SD adds bet-to-bet luck to the doubt about r. A big-stake coin-flipper with a small
+ *   edge has a good average and a poor chance up: they're left out below `minChanceUp`
+ *   (owner, 2026-12-09: "what matters is not losing money, not being profitable overall").
+ *
  * The set: money is the limit, so traders are taken best return-per-dollar-tied-up first
  * until the account's equity is used (the optimum for a budget with linear payoffs: the
  * fractional-knapsack rule). The set's chance of being up after 30 days adds the traders'
@@ -30,7 +35,12 @@ export interface Candidate {
   metrics: Partial<TraderMetrics> | null;
 }
 
-export type SkipReason = "not_replayed" | "no_edge" | "inactive" | "no_money";
+export type SkipReason = "not_replayed" | "no_edge" | "inactive" | "too_risky" | "no_money";
+
+/** Bad month: the 30-day result beaten 9 times in 10 (10th percentile, z = 1.2816). */
+const BAD_MONTH_Z = 1.2816;
+export const DEFAULT_MIN_CHANCE_UP = 0.8;
+export const CHANCE_UP_CHOICES = [0.7, 0.8, 0.9] as const;
 
 export interface TraderPlan {
   wallet: string;
@@ -47,6 +57,10 @@ export interface TraderPlan {
   expectedProfit: number;
   /** Standard deviation of that profit. */
   profitSd: number;
+  /** P(copying this trader alone is ahead after 30 days). */
+  chanceUp: number;
+  /** 1-in-10 bad 30 days (10th percentile of profit). */
+  badMonth: number;
   /** Expected 30-day profit per dollar tied up. */
   returnOnCapital: number;
 }
@@ -58,6 +72,9 @@ export interface Recommendation {
   profitSd: number;
   /** P(the whole set is up after 30 days), normal approximation. */
   chanceUp: number;
+  /** 1-in-10 bad 30 days for the whole set. */
+  badMonth: number;
+  minChanceUp: number;
   capitalUsd: number;
   equity: number;
 }
@@ -76,6 +93,10 @@ type Sizing = Pick<
 export function stakePerBet(equity: number, cfg: Sizing): number {
   if (cfg.sizingMode === "fixed") return cfg.fixedUsd;
   return Math.max(equity * cfg.stakePct * cfg.proportionalMultiplier, cfg.minCopyUsd);
+}
+
+function chanceAhead(expected: number, sd: number): number {
+  return sd > 0 ? normalCdf(expected / sd) : expected > 0 ? 1 : 0;
 }
 
 /** One trader's numbers, or why they can't be planned. */
@@ -109,6 +130,8 @@ export function planTrader(
   const luckVar = (stake * fill) ** 2 * sigma ** 2 * bets;
   const doubtVar = (dollars * se * shrink) ** 2;
 
+  const expectedProfit = r * dollars;
+  const profitSd = Math.sqrt(luckVar + doubtVar);
   const plan: TraderPlan = {
     wallet: c.wallet,
     expectedReturn: r,
@@ -117,8 +140,10 @@ export function planTrader(
     daysOpen,
     stakeUsd: stake,
     capitalUsd: Math.min(need, cap),
-    expectedProfit: r * dollars,
-    profitSd: Math.sqrt(luckVar + doubtVar),
+    expectedProfit,
+    profitSd,
+    chanceUp: chanceAhead(expectedProfit, profitSd),
+    badMonth: expectedProfit - BAD_MONTH_Z * profitSd,
     returnOnCapital: (r * HORIZON_DAYS) / daysOpen,
   };
   if (r <= 0) return { plan, reason: "no_edge" };
@@ -132,12 +157,15 @@ export function recommend(
   equity: number,
   cfg: Sizing,
   copyLossZ: number,
+  minChanceUp = DEFAULT_MIN_CHANCE_UP,
 ): Recommendation {
   const skipped: Recommendation["skipped"] = [];
   const ready: TraderPlan[] = [];
   for (const c of candidates) {
     const { plan, reason } = planTrader(c, equity, cfg, copyLossZ);
     if (reason || !plan) skipped.push({ wallet: c.wallet, reason: reason ?? "not_replayed", plan });
+    else if (plan.chanceUp < minChanceUp)
+      skipped.push({ wallet: c.wallet, reason: "too_risky", plan });
     else ready.push(plan);
   }
 
@@ -161,6 +189,7 @@ export function recommend(
             capitalUsd: left,
             expectedProfit: p.expectedProfit * share,
             profitSd: p.profitSd * share,
+            badMonth: p.badMonth * share,
           };
     picks.push(pick);
     left -= pick.capitalUsd;
@@ -173,7 +202,9 @@ export function recommend(
     skipped,
     expectedProfit,
     profitSd,
-    chanceUp: picks.length === 0 ? 0 : profitSd > 0 ? normalCdf(expectedProfit / profitSd) : 1,
+    chanceUp: picks.length === 0 ? 0 : chanceAhead(expectedProfit, profitSd),
+    badMonth: expectedProfit - BAD_MONTH_Z * profitSd,
+    minChanceUp,
     capitalUsd: picks.reduce((a, p) => a + p.capitalUsd, 0),
     equity,
   };

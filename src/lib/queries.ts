@@ -108,7 +108,7 @@ export async function getTraderCounts(category?: string) {
  * The best set of traders to follow with the paper account's money (src/lib/recommend.ts),
  * from everyone in Discover or Following, plus those traders' rows for display.
  */
-export async function getRecommendation() {
+export async function getRecommendation(minChanceUp?: number) {
   const db = getDb();
   const account = await ensureDefaultAccount(db);
   const [state, risk, scoring, discover, following] = await Promise.all([
@@ -119,7 +119,7 @@ export async function getRecommendation() {
     getTraderList({ tab: "following" }),
   ]);
   const rows = new Map([...discover, ...following].map((t) => [t.wallet, t]));
-  const rec = recommend([...rows.values()], state.equity, risk, scoring.copyLossZ);
+  const rec = recommend([...rows.values()], state.equity, risk, scoring.copyLossZ, minChanceUp);
   return { rec, rows };
 }
 
