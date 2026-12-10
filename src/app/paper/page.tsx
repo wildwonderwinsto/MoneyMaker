@@ -17,6 +17,7 @@ import { CreatePortfolioForm } from "@/components/custom-bets";
 import { ResetPaperForm } from "@/components/forms";
 import { LockedAction } from "@/components/locked-action";
 import { SellAllButton } from "@/components/sell-all-button";
+import { TakeProfitCard } from "@/components/take-profit-card";
 import {
   Card,
   CardAction,
@@ -31,7 +32,7 @@ import { portfolioSummaries } from "@/lib/custom/bets";
 import { syncBets } from "@/lib/custom/polymarket";
 import { getDb } from "@/lib/db/client";
 import { cents, num, pct, timeAgo, traderName, usd } from "@/lib/format";
-import { getPaperOverview, type PaperOverview } from "@/lib/queries";
+import { getPaperOverview, getTakeProfit, type PaperOverview } from "@/lib/queries";
 
 export const metadata: Metadata = { title: "Paper trading" };
 
@@ -54,7 +55,11 @@ export default function PaperPage() {
 
 async function PaperContent() {
   await connection();
-  const [p, admin] = await Promise.all([getPaperOverview(), isAdmin()]);
+  const [p, admin, takeProfit] = await Promise.all([
+    getPaperOverview(),
+    isAdmin(),
+    getTakeProfit(),
+  ]);
   const unrealized = p.open.reduce(
     (a, x) => a + x.shares * (x.currentPrice ?? x.avgPrice) - x.costBasis,
     0,
@@ -106,6 +111,8 @@ async function PaperContent() {
           hint={`${p.finishedCount} finished positions`}
         />
       </div>
+
+      <TakeProfitCard tp={takeProfit} admin={admin} />
 
       <Card className="gap-4 py-4 sm:gap-6 sm:py-6">
         <CardHeader className="px-3 sm:px-6">

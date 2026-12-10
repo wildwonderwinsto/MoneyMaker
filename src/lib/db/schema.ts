@@ -282,6 +282,7 @@ export type ReasonCode =
   | "price_too_high"
   | "price_too_low"
   | "daily_loss"
+  | "take_profit"
   | "no_sellers"
   | "no_buyers"
   | "price_moved"

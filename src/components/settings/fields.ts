@@ -20,6 +20,8 @@ type Values = Record<string, unknown>;
 
 export interface Ctx {
   equity: number;
+  /** Equity the take-profit target is measured from (default: equity). */
+  takeProfitBase?: number;
 }
 
 export type Field =
@@ -259,6 +261,47 @@ export const RISK_GROUPS: Group[] = [
         min: 0,
         max: 100,
         step: 1,
+      },
+      {
+        kind: "number",
+        name: "takeProfitPct",
+        label: "Take profit at",
+        help: "Once your paper equity is this far above where it started, sell every open position at the best prices buyers offer (your sell floor still applies; what can't sell stays open). Measured from your starting balance, or from your equity when you last resumed copying. 0 = off.",
+        unit: "pct",
+        min: 0,
+        max: 1000,
+        step: 1,
+        example: (v, ctx) => {
+          const up = n(v, "takeProfitPct");
+          if (!(up > 0)) return "Off: nothing is sold automatically.";
+          const base = ctx.takeProfitBase ?? ctx.equity;
+          const target = base * (1 + up);
+          const now = `You're at ${money(ctx.equity)}`;
+          return `Starting from ${money(base)}: sells everything when equity reaches ${money(target)}. ${
+            ctx.equity >= target
+              ? `${now}, already past it: saving this sells everything at the engine's next check.`
+              : `${now}, ${money(target - ctx.equity)} to go.`
+          }`;
+        },
+      },
+      {
+        kind: "choice",
+        name: "takeProfitThen",
+        label: "After taking profit",
+        help: "What the engine does once it has sold everything.",
+        options: [
+          {
+            value: "pause",
+            label: "Pause copying",
+            help: "Copy no new buys until you press Resume copying on the Paper page. Keeps the profit.",
+          },
+          {
+            value: "continue",
+            label: "Keep copying",
+            help: "Carry on copying. The next target is measured from your equity right after the sale.",
+          },
+        ],
+        showIf: (v) => n(v, "takeProfitPct") > 0,
       },
       {
         kind: "number",

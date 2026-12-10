@@ -28,6 +28,7 @@ export function codeFromReason(reason: string): ReasonCode {
     [/^Sold/, "sold"],
     [/^Price moved to/, "price_moved"],
     [/^Daily loss limit/, "daily_loss"],
+    [/^Take-profit target reached/, "take_profit"],
     [/^Signal is .* old/, "stale"],
     [/^Leader paid .*above/, "price_too_high"],
     [/^Leader paid .*below/, "price_too_low"],
@@ -136,6 +137,15 @@ export function explain(opts: {
         setting: "Daily loss limit",
       };
     }
+    case "take_profit":
+      return {
+        title: "Skipped: took profit, copying paused",
+        body: [
+          "Your equity reached your take-profit target, so the engine sold every open position and stopped opening new ones to keep the profit.",
+          "Press Resume copying on the Paper page to start again; the next target is then measured from your equity at that moment. Sells and settlements of anything still open carry on.",
+        ],
+        setting: "Take profit at",
+      };
     case "stale": {
       const age = num(d, "ageSeconds");
       const max = num(d, "maxAgeSeconds");

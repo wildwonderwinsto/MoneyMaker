@@ -151,11 +151,19 @@ export class EngineRunner {
       ...copy,
       settled: house.settled,
       hedged: house.hedged,
+      closed: copy.closed + house.closed,
+      tookProfit: house.tookProfit,
       errors: [...copy.errors, ...house.errors],
       durationMs: copy.durationMs + house.durationMs,
       skipped: copy.skipped ?? house.skipped,
     };
     this.lastStats = stats;
+    if (stats.tookProfit) {
+      const t = stats.tookProfit;
+      this.log(
+        `took profit: equity ${t.equity.toFixed(2)} ≥ target ${t.target.toFixed(2)}; sold ${t.sold}, ${t.left} left open`,
+      );
+    }
     if (stats.errors.length) this.log(`tick errors: ${stats.errors.slice(0, 3).join(" | ")}`);
     return stats;
   }

@@ -19,6 +19,7 @@ import {
 import { ensureDefaultAccount, loadAccountState } from "@/lib/copy/account";
 import { hasCashToBuy } from "@/lib/copy/sizing";
 import { readEngineStatus } from "@/lib/copy/status";
+import { loadTakeProfit } from "@/lib/copy/take-profit";
 import { getDb, type Db } from "@/lib/db/client";
 import {
   appSettings,
@@ -825,6 +826,18 @@ export async function getStorageStats() {
   };
 }
 export type StorageStats = Awaited<ReturnType<typeof getStorageStats>>;
+
+/** Take-profit status for the Paper page (target, progress, paused, last hit). */
+export async function getTakeProfit() {
+  const db = getDb();
+  const [cfg, account] = await Promise.all([getRiskConfig(db), ensureDefaultAccount(db)]);
+  const [status, state] = await Promise.all([
+    loadTakeProfit(db, cfg, account),
+    loadAccountState(db, account.id),
+  ]);
+  return { ...status, then: cfg.takeProfitThen, equity: state.equity };
+}
+export type TakeProfitView = Awaited<ReturnType<typeof getTakeProfit>>;
 
 export async function getSettings() {
   const db = getDb();

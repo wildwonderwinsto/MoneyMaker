@@ -54,6 +54,16 @@ export const RiskConfigSchema = z
     /** Stop opening new positions after losing this fraction of equity today (UTC). */
     maxDailyLossPct: z.number().gt(0, aboveZero("Daily loss limit")).max(1).default(0.1),
     /**
+     * Take profit (0 = off): once equity is this fraction above the base (the starting
+     * balance, or equity when copying was last resumed), sell every open position.
+     */
+    takeProfitPct: z.number().min(0).max(10).default(0),
+    /**
+     * After taking profit — pause: copy no new buys until Resume is pressed (locks the
+     *   profit in). continue: keep copying, with the next target measured from the new equity.
+     */
+    takeProfitThen: z.enum(["pause", "continue"]).default("pause"),
+    /**
      * Most copied buys into one open position (0 = no limit). Stops a burst of quick adds
      * from one trader stacking up a single market faster than you can react.
      */

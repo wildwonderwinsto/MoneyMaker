@@ -21,6 +21,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { isAdmin } from "@/lib/admin";
 import { ensureDefaultAccount, loadAccountState } from "@/lib/copy/account";
+import { loadTakeProfit } from "@/lib/copy/take-profit";
 import { getDb } from "@/lib/db/client";
 import { env } from "@/lib/env";
 import { timeAgo, traderName } from "@/lib/format";
@@ -52,7 +53,10 @@ async function SettingsContent() {
     getSettingsDiagnostics(admin),
     ensureDefaultAccount(db),
   ]);
-  const { equity } = await loadAccountState(db, account.id);
+  const [{ equity }, takeProfit] = await Promise.all([
+    loadAccountState(db, account.id),
+    loadTakeProfit(db, settings.risk, account),
+  ]);
   const passwordSet = Boolean(env().ADMIN_PASSWORD);
 
   return (
@@ -164,7 +168,12 @@ async function SettingsContent() {
           </CardDescription>
         </CardHeader>
         <CardContent className="px-3 sm:px-6">
-          <SettingsEditor kind="risk" values={settings.risk} admin={admin} ctx={{ equity }} />
+          <SettingsEditor
+            kind="risk"
+            values={settings.risk}
+            admin={admin}
+            ctx={{ equity, takeProfitBase: takeProfit.base }}
+          />
         </CardContent>
       </Card>
 

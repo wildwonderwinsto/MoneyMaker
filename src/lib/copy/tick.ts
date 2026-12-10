@@ -66,6 +66,14 @@ import { simulateSell, type Fill } from "./fillSim";
 import { oppositeToken, planHedge, type HedgeMode, type HedgeQuote } from "./hedge";
 import { getMarketInfo, getStoredMarketInfo, payoutPerShare } from "./markets";
 import { hasCashToBuy } from "./sizing";
+import {
+  loadTakeProfit,
+  readTakeProfitState,
+  resumeAfterTakeProfit,
+  takeProfitStatus,
+  writeTakeProfitState,
+  type TakeProfitHit,
+} from "./take-profit";
 
 export interface TickStats {
   skipped?: string;
@@ -79,6 +87,8 @@ export interface TickStats {
   retried: number;
   settled: number;
   hedged: number;
+  /** Set when this run hit the take-profit target and sold everything. */
+  tookProfit?: TakeProfitHit;
   errors: string[];
   durationMs: number;
 }
@@ -139,6 +149,8 @@ interface EngineCtx {
    * leaders' sells of these tokens are acted on (see loadWindDown).
    */
   exitOnly: Set<string>;
+  /** Paused after taking profit: no new buys (sells and settlements carry on). */
+  takeProfitPaused: boolean;
   stats: TickStats;
 }
 
@@ -269,6 +281,7 @@ export async function runTick(
     const windDown = doCopy
       ? await loadWindDown(db, account.id, followed)
       : { wallets: [], held: new Set<string>() };
+    const takeProfit = await loadTakeProfit(db, cfg, account);
     const ctx: EngineCtx = {
       accountId: account.id,
       cfg,
@@ -277,6 +290,7 @@ export async function runTick(
       // Only the copy phase sizes trades; housekeeping never reads typical stakes.
       typicalStakes: doCopy ? await loadTypicalStakes(db, [...followed]) : new Map(),
       exitOnly: windDown.held,
+      takeProfitPaused: takeProfit.paused,
       stats,
     };
 
@@ -302,6 +316,12 @@ export async function runTick(
         await settleAndMark(db, ctx);
       } catch (err) {
         stats.errors.push(`settle: ${errMsg(err)}`);
+      }
+      // After marking, so the check sees today's prices.
+      try {
+        await checkTakeProfit(db, ctx, account, nowMs);
+      } catch (err) {
+        stats.errors.push(`take profit: ${errMsg(err)}`);
       }
     }
     const traded = stats.copied + stats.closed + stats.settled + stats.hedged > 0;
@@ -347,6 +367,7 @@ export async function runStreamBatch(
       weights: new Map(leaders.map((l) => [l.wallet, l.weight])),
       typicalStakes: await loadTypicalStakes(db, [...followed]),
       exitOnly: windDown.held,
+      takeProfitPaused: (await loadTakeProfit(db, cfg, account)).paused,
       stats,
     };
     const ours = trades.filter((t) => isRelevant(ctx, t));
@@ -650,6 +671,7 @@ async function processTrades(
     const m = info.get(t.conditionId);
     return (
       canPay &&
+      !ctx.takeProfitPaused &&
       ctx.now - t.ts <= cfg.maxSignalAgeSeconds &&
       t.price <= cfg.maxEntryPrice &&
       t.price >= cfg.minEntryPrice &&
@@ -719,6 +741,7 @@ async function processTrades(
         traderExposure: exp.trader,
         dailyLossPct: lossFraction(startEquity, state.equity),
         positionBuys: await positionBuys(db, state, cfg, t),
+        takeProfitPaused: ctx.takeProfitPaused,
         cfg,
       });
     } else {
@@ -1215,7 +1238,8 @@ async function retrySkipped(db: Db, ctx: EngineCtx) {
   const { cfg } = ctx;
   const since = new Date((ctx.now - cfg.maxSignalAgeSeconds) * 1000);
   const followed = [...ctx.weights.keys()];
-  if (followed.length === 0) return;
+  // Paused after taking profit: no re-check can buy.
+  if (followed.length === 0 || ctx.takeProfitPaused) return;
   // Still out of cash: no re-check can buy, so don't ask Polymarket for markets and books.
   // Cash only: no need to load every open position (with titles and images) for it.
   const [{ cash }] = await db
@@ -1290,6 +1314,7 @@ async function retrySkipped(db: Db, ctx: EngineCtx) {
       traderExposure: exp.trader,
       dailyLossPct: lossFraction(startEquity, state.equity),
       positionBuys: await positionBuys(db, state, cfg, t),
+      takeProfitPaused: ctx.takeProfitPaused,
       cfg,
     });
     const ids = t.ids ?? [t.id];
@@ -1577,111 +1602,173 @@ async function exitPositions(
   nowMs: number,
   profitOnly = false,
 ): Promise<ExitResult> {
-  const out: ExitResult = { sold: 0, left: 0, proceeds: 0, pnl: 0 };
   const lease = await waitForLease(rawDb, 30);
-  if (!lease) return { ...out, skipped: "Engine busy" };
+  if (!lease) return { sold: 0, left: 0, proceeds: 0, pnl: 0, skipped: "Engine busy" };
   const db = lease.guard(rawDb);
   try {
     const [cfg, account] = await Promise.all([getRiskConfig(db), ensureDefaultAccount(db)]);
-    const open = await db
-      .select()
-      .from(paperPositions)
-      .where(
-        and(
-          eq(paperPositions.accountId, account.id),
-          wallet === null ? undefined : eq(paperPositions.sourceWallet, wallet),
-          eq(paperPositions.status, "open"),
-        ),
-      );
-    if (open.length === 0) return out;
-    const [info, books] = await Promise.all([
-      getMarketInfo(
-        db,
-        open.map((p) => p.conditionId),
-      ),
-      mapSettled([...new Set(open.map((p) => p.tokenId))], (id) => getBook(id)),
-    ]);
-    const ts = Math.floor(nowMs / 1000);
-    // The floor is measured from the book as fetched, not one an earlier sale here thinned.
-    const fetched = new Map(books);
-    // One position at a time, except profit only: there a hedge is taken with its copy.
-    const groups = new Map<number, PaperPosition[]>();
-    for (const p of open) {
-      const key = profitOnly && p.kind === "hedge" && p.hedgeOf !== null ? p.hedgeOf : p.id;
-      groups.set(key, [...(groups.get(key) ?? []), p]);
-    }
-    for (const group of groups.values()) {
-      const sales: { p: PaperPosition; book: OrderBook; fill: Fill }[] = [];
-      for (const p of group) {
-        const market = info.get(p.conditionId);
-        const book = books.get(p.tokenId);
-        // Closed markets are paid out by settlement, not sold.
-        if (!market || market.closed || !book || book.bids.length === 0) {
-          out.left++;
-          continue;
-        }
-        // The sell floor applies here too (UI-11). There's no trader price, so it's measured
-        // from the market midpoint; what can't sell above it stays open.
-        const ref = bookMidpoint(fetched.get(p.tokenId) ?? book);
-        const floor = cfg.sellFloorPct > 0 && ref !== null ? ref * (1 - cfg.sellFloorPct) : 0;
-        const fill = simulateSell(
-          book.bids,
-          p.shares,
-          floor,
-          cfg.takerFeeBps,
-          market.takerFeeRate ?? 0,
-        );
-        if (fill.shares <= 0) {
-          out.left++;
-          continue;
-        }
-        sales.push({ p, book, fill });
-      }
-      if (profitOnly) {
-        // What this sale would lock in: proceeds after fees, less the cost of the shares sold.
-        const gain = sales.reduce(
-          (sum, { p, fill }) => sum + fill.notional - p.costBasis * (fill.shares / p.shares),
-          0,
-        );
-        if (gain <= 1e-9) {
-          out.kept = (out.kept ?? 0) + sales.length;
-          continue;
-        }
-      }
-      for (const { p, book, fill } of sales) {
-        const pnl = await db.transaction((tx) =>
-          applySell(
-            tx,
-            p,
-            {
-              id: `exit:${p.id}:${ts}`,
-              wallet: p.sourceWallet,
-              ts,
-              conditionId: p.conditionId,
-              tokenId: p.tokenId,
-              side: "SELL",
-              price: book.bids[0].price,
-              size: fill.shares,
-              usdc: fill.notional,
-              outcome: p.outcome,
-              title: p.title,
-              slug: p.slug,
-              icon: p.image,
-            },
-            fill,
-          ),
-        );
-        // Two positions on one token (e.g. copied from two traders) share its bids (C-F16).
-        consumeBook(books, p.tokenId, "bids", fill.shares);
-        out.sold++;
-        out.proceeds += fill.notional;
-        out.pnl += pnl;
-        if (fill.shares < p.shares - 1e-6) out.left++;
-      }
-    }
-    if (out.sold > 0) await maybeSnapshot(db, account.id, 0);
-    return out;
+    return await sellOpen(db, cfg, account.id, wallet, nowMs, profitOnly);
   } finally {
     await lease.release();
   }
+}
+
+/** exitPositions' work, for a caller that already holds the engine lease. */
+async function sellOpen(
+  db: Db,
+  cfg: RiskConfig,
+  accountId: number,
+  wallet: string | null,
+  nowMs: number,
+  profitOnly = false,
+): Promise<ExitResult> {
+  const out: ExitResult = { sold: 0, left: 0, proceeds: 0, pnl: 0 };
+  const open = await db
+    .select()
+    .from(paperPositions)
+    .where(
+      and(
+        eq(paperPositions.accountId, accountId),
+        wallet === null ? undefined : eq(paperPositions.sourceWallet, wallet),
+        eq(paperPositions.status, "open"),
+      ),
+    );
+  if (open.length === 0) return out;
+  const [info, books] = await Promise.all([
+    getMarketInfo(
+      db,
+      open.map((p) => p.conditionId),
+    ),
+    mapSettled([...new Set(open.map((p) => p.tokenId))], (id) => getBook(id)),
+  ]);
+  const ts = Math.floor(nowMs / 1000);
+  // The floor is measured from the book as fetched, not one an earlier sale here thinned.
+  const fetched = new Map(books);
+  // One position at a time, except profit only: there a hedge is taken with its copy.
+  const groups = new Map<number, PaperPosition[]>();
+  for (const p of open) {
+    const key = profitOnly && p.kind === "hedge" && p.hedgeOf !== null ? p.hedgeOf : p.id;
+    groups.set(key, [...(groups.get(key) ?? []), p]);
+  }
+  for (const group of groups.values()) {
+    const sales: { p: PaperPosition; book: OrderBook; fill: Fill }[] = [];
+    for (const p of group) {
+      const market = info.get(p.conditionId);
+      const book = books.get(p.tokenId);
+      // Closed markets are paid out by settlement, not sold.
+      if (!market || market.closed || !book || book.bids.length === 0) {
+        out.left++;
+        continue;
+      }
+      // The sell floor applies here too (UI-11). There's no trader price, so it's measured
+      // from the market midpoint; what can't sell above it stays open.
+      const ref = bookMidpoint(fetched.get(p.tokenId) ?? book);
+      const floor = cfg.sellFloorPct > 0 && ref !== null ? ref * (1 - cfg.sellFloorPct) : 0;
+      const fill = simulateSell(
+        book.bids,
+        p.shares,
+        floor,
+        cfg.takerFeeBps,
+        market.takerFeeRate ?? 0,
+      );
+      if (fill.shares <= 0) {
+        out.left++;
+        continue;
+      }
+      sales.push({ p, book, fill });
+    }
+    if (profitOnly) {
+      // What this sale would lock in: proceeds after fees, less the cost of the shares sold.
+      const gain = sales.reduce(
+        (sum, { p, fill }) => sum + fill.notional - p.costBasis * (fill.shares / p.shares),
+        0,
+      );
+      if (gain <= 1e-9) {
+        out.kept = (out.kept ?? 0) + sales.length;
+        continue;
+      }
+    }
+    for (const { p, book, fill } of sales) {
+      const pnl = await db.transaction((tx) =>
+        applySell(
+          tx,
+          p,
+          {
+            id: `exit:${p.id}:${ts}`,
+            wallet: p.sourceWallet,
+            ts,
+            conditionId: p.conditionId,
+            tokenId: p.tokenId,
+            side: "SELL",
+            price: book.bids[0].price,
+            size: fill.shares,
+            usdc: fill.notional,
+            outcome: p.outcome,
+            title: p.title,
+            slug: p.slug,
+            icon: p.image,
+          },
+          fill,
+        ),
+      );
+      // Two positions on one token (e.g. copied from two traders) share its bids (C-F16).
+      consumeBook(books, p.tokenId, "bids", fill.shares);
+      out.sold++;
+      out.proceeds += fill.notional;
+      out.pnl += pnl;
+      if (fill.shares < p.shares - 1e-6) out.left++;
+    }
+  }
+  if (out.sold > 0) await maybeSnapshot(db, accountId, 0);
+  return out;
+}
+
+/**
+ * Take profit: once equity reaches the target, sell every open position (by Sell all's
+ * rules), then pause new buys or move the target up (takeProfitThen). Runs under the
+ * engine lease, after prices are marked. Equity is at midpoints; the sale gets the bids,
+ * so it locks in a little less than the equity that set it off.
+ */
+async function checkTakeProfit(
+  db: Db,
+  ctx: EngineCtx,
+  account: { resetAt: Date | null; startingBalance: number },
+  nowMs: number,
+) {
+  const { cfg } = ctx;
+  const state = await readTakeProfitState(db);
+  const tp = takeProfitStatus(cfg, account, state);
+  if (!tp.on) {
+    // Turning it off while paused resumes copying, as Resume would: otherwise turning it
+    // back on later would still be paused, or sell again at once against the old base.
+    if (takeProfitStatus({ takeProfitPct: 1 }, account, state).paused) {
+      const { equity } = await loadAccountState(db, ctx.accountId);
+      await resumeAfterTakeProfit(db, account, equity);
+    }
+    return;
+  }
+  if (tp.target === null || tp.paused) return;
+  const before = await loadAccountState(db, ctx.accountId);
+  if (before.equity < tp.target) return;
+  const r = await sellOpen(db, cfg, ctx.accountId, null, nowMs);
+  const after = await loadAccountState(db, ctx.accountId);
+  const hit: TakeProfitHit = {
+    at: new Date(nowMs).toISOString(),
+    equity: before.equity,
+    target: tp.target,
+    sold: r.sold,
+    left: r.left,
+    proceeds: r.proceeds,
+    pnl: r.pnl,
+    equityAfter: after.equity,
+  };
+  const pause = cfg.takeProfitThen === "pause";
+  await writeTakeProfitState(db, {
+    base: pause ? tp.base : after.equity > 0 ? after.equity : null,
+    pausedAt: pause ? hit.at : null,
+    last: hit,
+  });
+  ctx.takeProfitPaused = pause;
+  ctx.stats.tookProfit = hit;
+  ctx.stats.closed += r.sold;
 }

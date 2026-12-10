@@ -6,9 +6,10 @@ import { headers } from "next/headers";
 import { z } from "zod";
 
 import { checkPasswordAndSetCookie, clearAdminCookie, requireAdmin } from "@/lib/admin";
-import { ensureDefaultAccount, resetAccount } from "@/lib/copy/account";
+import { ensureDefaultAccount, loadAccountState, resetAccount } from "@/lib/copy/account";
 import { RiskConfigSchema } from "@/lib/copy/config";
 import { notifyEngine } from "@/lib/copy/runner";
+import { resumeAfterTakeProfit } from "@/lib/copy/take-profit";
 import {
   executeHedge,
   exitAll,
@@ -254,6 +255,24 @@ export async function sellAllAction(profitOnly = false): Promise<ActionResult> {
   } catch (err) {
     return { ok: false, message: err instanceof Error ? err.message : "Something went wrong" };
   }
+}
+
+/**
+ * Resume copying after the take-profit target paused it. The next target is measured from
+ * equity now, so it doesn't sell everything again straight away.
+ */
+export async function resumeCopyingAction(): Promise<ActionResult> {
+  return adminOnly(async () => {
+    const db = getDb();
+    const account = await ensureDefaultAccount(db);
+    const equity = await withEngineLease(db, async (locked) => {
+      const state = await loadAccountState(locked, account.id);
+      await resumeAfterTakeProfit(locked, account, state.equity);
+      return state.equity;
+    });
+    await notifyEngine();
+    return `Copying resumed. The next target is measured from ${usd(equity)}.`;
+  });
 }
 
 export async function resetPaperAction(_prev: ActionResult | null, form: FormData) {

@@ -75,6 +75,8 @@ export interface BuyContext {
   dailyLossPct: number;
   /** Copied buys already in our open position for this trader and outcome (0 = none). */
   positionBuys?: number;
+  /** Copying is paused after taking profit (see take-profit.ts). */
+  takeProfitPaused?: boolean;
   cfg: RiskConfig;
 }
 
@@ -111,6 +113,10 @@ export const SELL_RETRYABLE_CODES: ReadonlySet<ReasonCode> = new Set([
 
 export function decideBuy(ctx: BuyContext): Decision {
   const { trade, market, book, cfg, now } = ctx;
+  // Paused after taking profit: nothing else matters until the admin resumes copying.
+  if (ctx.takeProfitPaused) {
+    return skip("Take-profit target reached: copying paused until you resume", "take_profit");
+  }
   // Cash first: with none to spend, no other check can lead to a buy.
   if (!hasCashToBuy(ctx.cash, cfg)) {
     return skip(
