@@ -300,6 +300,11 @@ export const RISK_GROUPS: Group[] = [
             label: "Keep copying",
             help: "Carry on copying. The next target is measured from your equity right after the sale.",
           },
+          {
+            value: "rebuy",
+            label: "Buy back and keep copying",
+            help: "Right after the sale, buy the same shares back (from the same traders, so their sells are still copied) and carry on copying. Books the profit and resets the target; costs the spread and fees both ways. Pays at most the sale price plus your price drift limit, and only with the cash you have; hedges aren't bought back. The next target is measured from your equity after buying back.",
+          },
         ],
         showIf: (v) => n(v, "takeProfitPct") > 0,
       },

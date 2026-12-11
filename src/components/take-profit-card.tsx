@@ -27,6 +27,12 @@ export function TakeProfitCard({ tp, admin }: { tp: TakeProfitView; admin: boole
       {last.left > 0 &&
         `; ${last.left} couldn't be sold right then (no buyers or market closed) and stay open`}
       . Equity after the sale: {usd(last.equityAfter)}.
+      {last.rebought !== undefined &&
+        ` Bought ${last.rebought} back for ${usd(last.rebuyCost ?? 0)}${
+          last.notRebought
+            ? `; ${last.notRebought} couldn't be bought back (no sellers in range or not enough cash)`
+            : ""
+        }.`}
     </>
   );
 
@@ -84,7 +90,9 @@ export function TakeProfitCard({ tp, admin }: { tp: TakeProfitView; admin: boole
           Measured from {usd(tp.base)}.{" "}
           {tp.then === "pause"
             ? "Afterwards copying pauses until you resume it."
-            : "Afterwards copying carries on, with the next target measured from the new equity."}{" "}
+            : tp.then === "rebuy"
+              ? "Afterwards the engine buys the same shares back and carries on, with the next target measured from the new equity."
+              : "Afterwards copying carries on, with the next target measured from the new equity."}{" "}
           <Link href="/settings" className="underline">
             Change in Settings
           </Link>

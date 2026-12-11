@@ -268,6 +268,38 @@ describe("take profit in the engine", () => {
     expect(tp.target).toBeCloseTo(1440, 6);
   });
 
+  it("'buy back' sells, buys the same shares back from the same trader, and re-arms", async () => {
+    const account = await seed();
+    await risk({ takeProfitPct: 0.2, takeProfitThen: "rebuy" });
+    priceAt(0.81); // sells 500 at the 80¢ bid, buys back at the 81¢ ask
+    const stats = await housekeeping();
+    expect(stats.tookProfit).toMatchObject({ sold: 1, rebought: 1, notRebought: 0 });
+    expect(stats.tookProfit!.rebuyCost).toBeCloseTo(405, 6);
+
+    const open = await db.select().from(paperPositions).where(eq(paperPositions.status, "open"));
+    expect(open).toHaveLength(1);
+    expect(open[0]).toMatchObject({ sourceWallet: LEADER, tokenId: YES, kind: "copy" });
+    expect(open[0].shares).toBeCloseTo(500, 6);
+    expect(open[0].costBasis).toBeCloseTo(405, 6);
+    const state = await loadAccountState(db, account.id);
+    expect(state.cash).toBeCloseTo(1200 - 405, 6);
+
+    const tp = await loadTakeProfit(db, { takeProfitPct: 0.2 }, account);
+    expect(tp.paused).toBe(false);
+    expect(tp.base).toBeCloseTo(state.equity, 6);
+    // Doesn't sell again straight away.
+    expect((await housekeeping()).tookProfit).toBeUndefined();
+  });
+
+  it("'buy back' skips what it can't afford within the price limit", async () => {
+    await seed();
+    await risk({ takeProfitPct: 0.2, takeProfitThen: "rebuy", maxPriceDrift: 0 });
+    priceAt(0.81); // ask 81¢ is above the 80¢ sale price with no drift allowed
+    const stats = await housekeeping();
+    expect(stats.tookProfit).toMatchObject({ sold: 1, rebought: 0, notRebought: 1 });
+    expect(await openCount()).toBe(0);
+  });
+
   it("turning it off while paused resumes copying from equity then", async () => {
     const account = await seed();
     await risk({ takeProfitPct: 0.2 });
