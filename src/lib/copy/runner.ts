@@ -182,6 +182,25 @@ export class EngineRunner {
     }
   }
 
+  private recovering: Promise<void> | null = null;
+
+  /**
+   * Run a catch-up tick in the background (used by /api/cron/tick when the loop looks
+   * stalled). Never waits for it: the cron caller must get a fast answer, because
+   * cron-job.org counts a slow reply as a failure and disables the job after enough of them.
+   * Returns false if a catch-up tick is already running.
+   */
+  recover(): boolean {
+    if (this.recovering) return false;
+    this.recovering = this.tick()
+      .then(() => this.publishStatus())
+      .catch((err) => this.log(`recovery tick failed: ${err instanceof Error ? err.message : err}`))
+      .finally(() => {
+        this.recovering = null;
+      });
+    return true;
+  }
+
   /** Re-read settings and the follow list (call after either changes). */
   async refresh() {
     const db = this.db();

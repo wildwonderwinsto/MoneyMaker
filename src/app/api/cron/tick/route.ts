@@ -4,7 +4,8 @@
  * POST only: it changes state, so a GET (link, prefetch, crawler) must never run a tick.
  *
  * When the in-process loop is running (see src/instrumentation.ts) it already ticks every
- * 15–60 s, so this only runs a tick itself if the loop looks stalled. Without the loop
+ * 15–60 s, so this only starts a catch-up tick (in the background, replying at once) if the
+ * loop looks stalled. Without the loop
  * (ENGINE_LOOP=off) every call runs a tick, as before.
  */
 import { bearerToken, safeEqual } from "@/lib/auth";
@@ -39,12 +40,10 @@ async function handle(request: Request): Promise<Response> {
           stream: runner.streamStatus,
         });
       }
-      const stats = await runner.tick();
-      await runner.publishStatus().catch(() => undefined);
-      return Response.json(
-        { loop: true, recovered: true, ...stats },
-        { status: stats.errors.length ? 207 : 200 },
-      );
+      // Answer now and catch up in the background: a reply slower than cron-job.org's
+      // timeout counts as a failure, and enough failures disable the job.
+      const started = runner.recover();
+      return Response.json({ loop: true, recovering: true, started }, { status: 202 });
     }
     const stats = await runTick(getDb());
     return Response.json(stats, { status: stats.errors.length ? 207 : 200 });

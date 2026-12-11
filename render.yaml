@@ -2,6 +2,7 @@
 # Free web service hosting the dashboards + the /api/cron/tick copy-engine endpoint.
 # cron-job.org calls the tick every minute, which also keeps the free instance awake
 # (one always-on service uses ~744 of the 750 free hours per month).
+# The app also pings its own RENDER_EXTERNAL_URL every 4 min (src/lib/keepalive.ts) as a backup.
 services:
   - type: web
     name: moneymaker

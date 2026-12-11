@@ -73,8 +73,13 @@ Buys into a sports game stop once the game has started (`gameStartTime`): in-pla
 less than pre-game ones. Combo bets (one bet on several markets) can't be copied and are skipped.
 The same rules apply to the traders' copy replay.
 
-`/api/cron/tick` (cron-job.org, every minute) keeps the free instance awake and runs a tick
-itself if the loop ever stalls. Set `ENGINE_LOOP=off` to rely on cron alone.
+`/api/cron/tick` (cron-job.org, every minute) keeps the free instance awake and starts a tick
+in the background if the loop ever stalls (it always replies at once, so cron-job.org never
+times out and disables the job). Set `ENGINE_LOOP=off` to rely on cron alone.
+
+On Render the app also pings its own public URL every 4 minutes (`RENDER_EXTERNAL_URL`, set by
+Render), so it stays awake even if the cron job stops. That can't wake an instance that is
+already asleep; cron does that. Set `KEEPALIVE=off` to turn the self-ping off.
 
 Every decision, including skips, is logged on the **Live** page. Hover or tap a reason for
 the full explanation with the exact prices and limits involved.
@@ -151,6 +156,9 @@ npm run smoke:polymarket                 # live API sanity check
 
 - Render free: 750 hours per month covers one always-on service. The instance may restart at
   any time; nothing is lost because all state lives in Supabase.
+- **If the site keeps falling asleep:** open cron-job.org and check the job is still
+  **enabled** (it disables jobs after repeated failures and emails you) and that its history
+  shows 200/202 replies. A 401 means the `Authorization` header doesn't match `CRON_SECRET`.
 - Supabase free: 500 MB. Only Stage 1 survivors get a history download, failed wallets'
   history is deleted, and removed traders' data with it, which keeps it well under that. It pauses only after 7 days with no activity, which the 1-minute
   tick prevents.

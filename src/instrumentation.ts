@@ -15,6 +15,9 @@ export async function register() {
         "Set ADMIN_PASSWORD, or use DATABASE_URL=pglite:./.data/pglite for local development.",
     );
   }
+  // Keep the free Render instance from sleeping even if the external cron stops calling.
+  const { startKeepAlive } = await import("./lib/keepalive");
+  startKeepAlive();
   if (process.env.ENGINE_LOOP === "off") return;
   const { startEngine } = await import("./lib/copy/runner");
   startEngine();
