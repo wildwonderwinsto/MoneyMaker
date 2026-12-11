@@ -61,29 +61,6 @@ export function simulateBuy(
   };
 }
 
-/**
- * USDC (fees included) that buying `shares` from `asks` costs, never paying more than
- * `limitPrice`. Less shares' worth when the book runs out under the limit.
- */
-export function costToBuy(
-  asks: BookLevel[],
-  shares: number,
-  limitPrice: number,
-  feeBps = 0,
-  feeRate = 0,
-): number {
-  const bps = feeBps / 10_000;
-  let remaining = shares;
-  let usd = 0;
-  for (const level of asks) {
-    if (level.price > limitPrice + 1e-9 || remaining <= 1e-9) break;
-    const take = Math.min(level.size, remaining);
-    usd += take * (level.price * (1 + bps) + takerFee(1, level.price, feeRate));
-    remaining -= take;
-  }
-  return usd;
-}
-
 /** Sell up to `shares` into `bids`, never accepting less than `limitPrice`. */
 export function simulateSell(
   bids: BookLevel[],

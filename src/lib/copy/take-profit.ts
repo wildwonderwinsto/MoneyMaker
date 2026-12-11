@@ -1,8 +1,7 @@
 /**
  * Take profit: once paper equity is `takeProfitPct` above its base, the engine sells every
  * open position. The base is the starting balance until the target is first hit; after
- * that it is the equity when copying resumed (pause), right after the sale (continue), or
- * right after buying the sold shares back (rebuy).
+ * that it is the equity when copying resumed (pause) or right after the sale (continue).
  *
  * State lives in app_settings ("take_profit"). State written before the account's last
  * reset (or Start over) is ignored, so a fresh account starts from its new balance.
@@ -30,10 +29,6 @@ const LastHitSchema = z.object({
   pnl: z.number(),
   /** Equity right after the sale (bids are below midpoints, so a little under `equity`). */
   equityAfter: z.number(),
-  /** "Buy back" mode: positions bought back, what that cost, and sold ones that couldn't be. */
-  rebought: z.number().optional(),
-  rebuyCost: z.number().optional(),
-  notRebought: z.number().optional(),
 });
 export type TakeProfitHit = z.infer<typeof LastHitSchema>;
 

@@ -62,7 +62,7 @@ import {
   type LeaderTrade,
   type MarketInfo,
 } from "./engine";
-import { costToBuy, simulateBuy, simulateSell, type Fill } from "./fillSim";
+import { simulateSell, type Fill } from "./fillSim";
 import { oppositeToken, planHedge, type HedgeMode, type HedgeQuote } from "./hedge";
 import { getMarketInfo, getStoredMarketInfo, payoutPerShare } from "./markets";
 import { hasCashToBuy } from "./sizing";
@@ -1568,8 +1568,6 @@ export interface ExitResult {
   kept?: number;
   /** Set when nothing could be tried (engine busy). */
   skipped?: string;
-  /** Each sale made: the position as it was, shares sold and their average price. */
-  sales?: { p: PaperPosition; shares: number; price: number }[];
 }
 
 /**
@@ -1718,7 +1716,6 @@ async function sellOpen(
       out.sold++;
       out.proceeds += fill.notional;
       out.pnl += pnl;
-      (out.sales ??= []).push({ p, shares: fill.shares, price: fill.avgPrice });
       if (fill.shares < p.shares - 1e-6) out.left++;
     }
   }
@@ -1765,96 +1762,13 @@ async function checkTakeProfit(
     pnl: r.pnl,
     equityAfter: after.equity,
   };
-  let base = after.equity;
-  if (cfg.takeProfitThen === "rebuy") {
-    const back = await rebuySold(db, cfg, ctx.accountId, r.sales ?? [], nowMs);
-    hit.rebought = back.bought;
-    hit.rebuyCost = back.cost;
-    hit.notRebought = back.missed;
-    // Measured from equity after buying back (the spread paid lowers it), so it doesn't
-    // sell again straight away.
-    base = (await loadAccountState(db, ctx.accountId)).equity;
-  }
   const pause = cfg.takeProfitThen === "pause";
   await writeTakeProfitState(db, {
-    base: pause ? tp.base : base > 0 ? base : null,
+    base: pause ? tp.base : after.equity > 0 ? after.equity : null,
     pausedAt: pause ? hit.at : null,
     last: hit,
   });
   ctx.takeProfitPaused = pause;
   ctx.stats.tookProfit = hit;
   ctx.stats.closed += r.sold;
-}
-
-/**
- * Take profit's "buy back": buy the shares each copied position just sold, at the asks,
- * under the same trader so the engine keeps mirroring their sells. Pays at most the sale
- * price plus the price drift allowed on copies; spends no more than the cash there is.
- * Hedges aren't bought back (auto-hedge re-hedges the copies if it's on).
- */
-async function rebuySold(
-  db: Db,
-  cfg: RiskConfig,
-  accountId: number,
-  sales: NonNullable<ExitResult["sales"]>,
-  nowMs: number,
-): Promise<{ bought: number; cost: number; missed: number }> {
-  const out = { bought: 0, cost: 0, missed: 0 };
-  const copies = sales.filter((s) => s.p.kind === "copy");
-  if (copies.length === 0) return out;
-  const [info, books, state] = await Promise.all([
-    getMarketInfo(
-      db,
-      copies.map((s) => s.p.conditionId),
-    ),
-    mapSettled([...new Set(copies.map((s) => s.p.tokenId))], (id) => getBook(id)),
-    loadAccountState(db, accountId),
-  ]);
-  let cash = state.cash;
-  const ts = Math.floor(nowMs / 1000);
-  for (const { p, shares, price } of copies) {
-    const market = info.get(p.conditionId);
-    const book = books.get(p.tokenId);
-    if (!market || market.closed || !book || book.asks.length === 0) {
-      out.missed++;
-      continue;
-    }
-    const limit = Math.min(price + cfg.maxPriceDrift, 0.999);
-    const feeRate = market.takerFeeRate ?? 0;
-    const usd = Math.min(costToBuy(book.asks, shares, limit, cfg.takerFeeBps, feeRate), cash);
-    const fill = simulateBuy(book.asks, usd, limit, cfg.takerFeeBps, feeRate);
-    if (fill.shares <= 0 || fill.shares < book.minOrderSize) {
-      out.missed++;
-      continue;
-    }
-    await db.transaction((tx) =>
-      applyBuy(
-        tx,
-        accountId,
-        {
-          id: `rebuy:${p.id}:${ts}`,
-          wallet: p.sourceWallet,
-          ts,
-          conditionId: p.conditionId,
-          tokenId: p.tokenId,
-          side: "BUY",
-          price,
-          size: fill.shares,
-          usdc: fill.notional,
-          outcome: p.outcome,
-          title: p.title,
-          slug: p.slug,
-          icon: p.image,
-        },
-        market,
-        fill,
-      ),
-    );
-    consumeBook(books, p.tokenId, "asks", fill.shares);
-    cash -= fill.notional;
-    out.bought++;
-    out.cost += fill.notional;
-  }
-  if (out.bought > 0) await maybeSnapshot(db, accountId, 0);
-  return out;
 }

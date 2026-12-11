@@ -161,10 +161,7 @@ export class EngineRunner {
     if (stats.tookProfit) {
       const t = stats.tookProfit;
       this.log(
-        `took profit: equity ${t.equity.toFixed(2)} ≥ target ${t.target.toFixed(2)}; sold ${t.sold}, ${t.left} left open` +
-          (t.rebought !== undefined
-            ? `; bought ${t.rebought} back for ${t.rebuyCost?.toFixed(2)}, ${t.notRebought ?? 0} not`
-            : ""),
+        `took profit: equity ${t.equity.toFixed(2)} ≥ target ${t.target.toFixed(2)}; sold ${t.sold}, ${t.left} left open`,
       );
     }
     if (stats.errors.length) this.log(`tick errors: ${stats.errors.slice(0, 3).join(" | ")}`);
