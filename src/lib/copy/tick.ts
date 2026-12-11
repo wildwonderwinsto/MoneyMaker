@@ -67,6 +67,7 @@ import { oppositeToken, planHedge, type HedgeMode, type HedgeQuote } from "./hed
 import { getMarketInfo, getStoredMarketInfo, payoutPerShare } from "./markets";
 import { hasCashToBuy } from "./sizing";
 import {
+  currentTakeProfitState,
   loadTakeProfit,
   readTakeProfitState,
   resumeAfterTakeProfit,
@@ -1568,6 +1569,8 @@ export interface ExitResult {
   kept?: number;
   /** Set when nothing could be tried (engine busy). */
   skipped?: string;
+  /** Dry run: what the shares it would sell are worth at their marked (midpoint) prices. */
+  markSold?: number;
 }
 
 /**
@@ -1607,20 +1610,24 @@ async function exitPositions(
   const db = lease.guard(rawDb);
   try {
     const [cfg, account] = await Promise.all([getRiskConfig(db), ensureDefaultAccount(db)]);
-    return await sellOpen(db, cfg, account.id, wallet, nowMs, profitOnly);
+    return await sellOpen(db, cfg, account.id, wallet, nowMs, { profitOnly });
   } finally {
     await lease.release();
   }
 }
 
-/** exitPositions' work, for a caller that already holds the engine lease. */
+/**
+ * exitPositions' work, for a caller that already holds the engine lease. With `dryRun`,
+ * nothing is sold: the result says what selling would fetch right now (`proceeds`) and
+ * what the shares it would sell are worth at their marks (`markSold`).
+ */
 async function sellOpen(
   db: Db,
   cfg: RiskConfig,
   accountId: number,
   wallet: string | null,
   nowMs: number,
-  profitOnly = false,
+  { profitOnly = false, dryRun = false }: { profitOnly?: boolean; dryRun?: boolean } = {},
 ): Promise<ExitResult> {
   const out: ExitResult = { sold: 0, left: 0, proceeds: 0, pnl: 0 };
   const open = await db
@@ -1689,6 +1696,14 @@ async function sellOpen(
       }
     }
     for (const { p, book, fill } of sales) {
+      if (dryRun) {
+        out.markSold = (out.markSold ?? 0) + fill.shares * (p.currentPrice ?? p.avgPrice);
+        consumeBook(books, p.tokenId, "bids", fill.shares);
+        out.sold++;
+        out.proceeds += fill.notional;
+        if (fill.shares < p.shares - 1e-6) out.left++;
+        continue;
+      }
       const pnl = await db.transaction((tx) =>
         applySell(
           tx,
@@ -1724,10 +1739,15 @@ async function sellOpen(
 }
 
 /**
- * Take profit: once equity reaches the target, sell every open position (by Sell all's
- * rules), then pause new buys or move the target up (takeProfitThen). Runs under the
- * engine lease, after prices are marked. Equity is at midpoints; the sale gets the bids,
- * so it locks in a little less than the equity that set it off.
+ * Take profit: once selling every open position (by Sell all's rules) would bring the
+ * money to the target, sell them, then pause new buys or move the target up
+ * (takeProfitThen). Runs under the engine lease, after prices are marked.
+ *
+ * Measured by what the sale would fetch at the bids, not equity at midpoints: in thin
+ * markets the bids sit far below the midpoint, and a sale set off by midpoint equity
+ * locked in less than the target (2026-12-11: $1,116 at midpoints sold for $1,059
+ * against a $1,100 target). Bids are never above midpoints, so the books are only
+ * fetched once equity is past the target.
  */
 async function checkTakeProfit(
   db: Db,
@@ -1736,12 +1756,13 @@ async function checkTakeProfit(
   nowMs: number,
 ) {
   const { cfg } = ctx;
-  const state = await readTakeProfitState(db);
-  const tp = takeProfitStatus(cfg, account, state);
+  const raw = await readTakeProfitState(db);
+  const tp = takeProfitStatus(cfg, account, raw);
+  const state = currentTakeProfitState(raw, account);
   if (!tp.on) {
     // Turning it off while paused resumes copying, as Resume would: otherwise turning it
     // back on later would still be paused, or sell again at once against the old base.
-    if (takeProfitStatus({ takeProfitPct: 1 }, account, state).paused) {
+    if (takeProfitStatus({ takeProfitPct: 1 }, account, raw).paused) {
       const { equity } = await loadAccountState(db, ctx.accountId);
       await resumeAfterTakeProfit(db, account, equity);
     }
@@ -1749,12 +1770,26 @@ async function checkTakeProfit(
   }
   if (tp.target === null || tp.paused) return;
   const before = await loadAccountState(db, ctx.accountId);
-  if (before.equity < tp.target) return;
+  if (before.equity < tp.target) {
+    if (state.waiting) await writeTakeProfitState(db, { ...state, waiting: null });
+    return;
+  }
+  const plan = await sellOpen(db, cfg, ctx.accountId, null, nowMs, { dryRun: true });
+  const sellValue = before.equity - (plan.markSold ?? 0) + plan.proceeds;
+  // Past the target at midpoints, but buyers pay too little to get there (or nothing open
+  // can sell right now, so there's no profit to take): wait.
+  if (sellValue < tp.target || (plan.sold === 0 && plan.left > 0)) {
+    await writeTakeProfitState(db, {
+      ...state,
+      waiting: { at: new Date(nowMs).toISOString(), equity: before.equity, sellValue },
+    });
+    return;
+  }
   const r = await sellOpen(db, cfg, ctx.accountId, null, nowMs);
   const after = await loadAccountState(db, ctx.accountId);
   const hit: TakeProfitHit = {
     at: new Date(nowMs).toISOString(),
-    equity: before.equity,
+    equity: sellValue,
     target: tp.target,
     sold: r.sold,
     left: r.left,
@@ -1767,6 +1802,7 @@ async function checkTakeProfit(
     base: pause ? tp.base : after.equity > 0 ? after.equity : null,
     pausedAt: pause ? hit.at : null,
     last: hit,
+    waiting: null,
   });
   ctx.takeProfitPaused = pause;
   ctx.stats.tookProfit = hit;

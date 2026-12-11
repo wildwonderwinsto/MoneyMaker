@@ -1,6 +1,7 @@
 /**
- * Take profit: once paper equity is `takeProfitPct` above its base, the engine sells every
- * open position. The base is the starting balance until the target is first hit; after
+ * Take profit: once selling every open position would bring paper money `takeProfitPct`
+ * above its base (cash plus what buyers pay right now, not equity at midpoints), the engine
+ * sells them. The base is the starting balance until the target is first hit; after
  * that it is the equity when copying resumed (pause) or right after the sale (continue).
  *
  * State lives in app_settings ("take_profit"). State written before the account's last
@@ -19,7 +20,11 @@ export const TAKE_PROFIT_KEY = "take_profit";
 const LastHitSchema = z.object({
   /** When the target was hit (ISO). */
   at: z.string(),
-  /** Equity (at midpoint prices) that set it off, and the target it reached. */
+  /**
+   * What selling everything would fetch when it went off (cash + the sale at the bids,
+   * plus anything that couldn't sell at its mark), and the target it reached. Before
+   * 2026-12-11 this was equity at midpoints.
+   */
   equity: z.number(),
   target: z.number(),
   /** What selling everything did. */
@@ -27,7 +32,7 @@ const LastHitSchema = z.object({
   left: z.number(),
   proceeds: z.number(),
   pnl: z.number(),
-  /** Equity right after the sale (bids are below midpoints, so a little under `equity`). */
+  /** Equity right after the sale. */
   equityAfter: z.number(),
 });
 export type TakeProfitHit = z.infer<typeof LastHitSchema>;
@@ -40,6 +45,14 @@ export const TakeProfitStateSchema = z.object({
   /** Set while copying is paused after taking profit ("pause" mode). */
   pausedAt: z.string().nullable().default(null),
   last: LastHitSchema.nullable().default(null),
+  /**
+   * Last check where equity at midpoints was past the target but selling would fetch less,
+   * so it waited. Cleared once equity drops back under the target or it sells.
+   */
+  waiting: z
+    .object({ at: z.string(), equity: z.number(), sellValue: z.number() })
+    .nullable()
+    .default(null),
 });
 export type TakeProfitState = z.infer<typeof TakeProfitStateSchema>;
 
@@ -53,10 +66,15 @@ export interface TakeProfitStatus {
   paused: boolean;
   pausedAt: Date | null;
   last: TakeProfitHit | null;
+  /** Past the target at midpoints, but selling would fetch less (see the state). */
+  waiting: TakeProfitState["waiting"];
 }
 
 /** State written before the account was last reset belongs to the old account. */
-function current(state: TakeProfitState, account: Pick<Account, "resetAt">): TakeProfitState {
+export function currentTakeProfitState(
+  state: TakeProfitState,
+  account: Pick<Account, "resetAt">,
+): TakeProfitState {
   const stale =
     state.at === null ||
     (account.resetAt !== null && new Date(state.at).getTime() < account.resetAt.getTime());
@@ -68,7 +86,7 @@ export function takeProfitStatus(
   account: Pick<Account, "resetAt" | "startingBalance">,
   raw: TakeProfitState,
 ): TakeProfitStatus {
-  const state = current(raw, account);
+  const state = currentTakeProfitState(raw, account);
   const on = cfg.takeProfitPct > 0;
   const base = state.base ?? account.startingBalance;
   const paused = on && state.pausedAt !== null;
@@ -79,6 +97,7 @@ export function takeProfitStatus(
     paused,
     pausedAt: paused ? new Date(state.pausedAt!) : null,
     last: state.last,
+    waiting: on && !paused ? state.waiting : null,
   };
 }
 
@@ -96,10 +115,14 @@ export async function loadTakeProfit(
 
 export function writeTakeProfitState(
   db: Db,
-  state: Omit<TakeProfitState, "at">,
+  state: Omit<TakeProfitState, "at" | "waiting"> & Partial<Pick<TakeProfitState, "waiting">>,
   now = new Date(),
 ): Promise<void> {
-  return writeSetting(db, TAKE_PROFIT_KEY, { ...state, at: now.toISOString() });
+  return writeSetting(db, TAKE_PROFIT_KEY, {
+    ...state,
+    waiting: state.waiting ?? null,
+    at: now.toISOString(),
+  });
 }
 
 /**
@@ -111,10 +134,11 @@ export async function resumeAfterTakeProfit(
   account: Pick<Account, "resetAt" | "startingBalance">,
   equity: number,
 ): Promise<void> {
-  const state = current(await readTakeProfitState(db), account);
+  const state = currentTakeProfitState(await readTakeProfitState(db), account);
   await writeTakeProfitState(db, {
     base: equity > 0 ? equity : null,
     pausedAt: null,
     last: state.last,
+    waiting: null,
   });
 }

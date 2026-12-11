@@ -54,7 +54,10 @@ export function TakeProfitCard({ tp, admin }: { tp: TakeProfitView; admin: boole
   }
 
   const target = tp.target!;
-  const progress = Math.min(1, Math.max(0, (tp.equity - tp.base) / (target - tp.base)));
+  // Past the target at market prices but buyers pay less: progress is what selling fetches.
+  const waiting = tp.waiting && tp.equity >= target ? tp.waiting : null;
+  const value = waiting ? waiting.sellValue : tp.equity;
+  const progress = Math.min(1, Math.max(0, (value - tp.base) / (target - tp.base)));
   return (
     <Card className="gap-3 py-4">
       <CardContent className="space-y-2 px-3 text-sm sm:px-6">
@@ -64,10 +67,13 @@ export function TakeProfitCard({ tp, admin }: { tp: TakeProfitView; admin: boole
             Take profit: sells everything at {usd(target)}
           </p>
           <p className="text-muted-foreground tabular-nums">
-            {usd(tp.equity)} now ·{" "}
-            {tp.equity >= target
-              ? "selling at the engine's next check"
-              : `${usd(target - tp.equity)} to go`}
+            {waiting
+              ? `${usd(tp.equity)} at market prices, but selling now would fetch ${usd(waiting.sellValue)} · ${usd(target - waiting.sellValue)} to go`
+              : `${usd(tp.equity)} now · ${
+                  tp.equity >= target
+                    ? "checks what selling would fetch at the engine's next run"
+                    : `${usd(target - tp.equity)} to go`
+                }`}
           </p>
         </div>
         <div
@@ -81,7 +87,8 @@ export function TakeProfitCard({ tp, admin }: { tp: TakeProfitView; admin: boole
           <div className="bg-yes h-full rounded-full" style={{ width: `${progress * 100}%` }} />
         </div>
         <p className="text-muted-foreground text-xs">
-          Measured from {usd(tp.base)}.{" "}
+          Measured from {usd(tp.base)}. It only sells once selling everything would actually bring
+          you to the target at what buyers pay.{" "}
           {tp.then === "pause"
             ? "Afterwards copying pauses until you resume it."
             : "Afterwards copying carries on, with the next target measured from the new equity."}{" "}

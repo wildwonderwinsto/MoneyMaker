@@ -266,7 +266,7 @@ export const RISK_GROUPS: Group[] = [
         kind: "number",
         name: "takeProfitPct",
         label: "Take profit at",
-        help: "Once your paper equity is this far above where it started, sell every open position at the best prices buyers offer (your sell floor still applies; what can't sell stays open). Measured from your starting balance, or from your equity when you last resumed copying. 0 = off.",
+        help: "Once selling every open position would bring your paper money this far above where it started, sell them at the best prices buyers offer (your sell floor still applies; what can't sell stays open). It counts what buyers would actually pay, not market prices, so you end up with the target, not less. Measured from your starting balance, or from your equity when you last resumed copying. 0 = off.",
         unit: "pct",
         min: 0,
         max: 1000,
@@ -277,9 +277,9 @@ export const RISK_GROUPS: Group[] = [
           const base = ctx.takeProfitBase ?? ctx.equity;
           const target = base * (1 + up);
           const now = `You're at ${money(ctx.equity)}`;
-          return `Starting from ${money(base)}: sells everything when equity reaches ${money(target)}. ${
+          return `Starting from ${money(base)}: sells everything once selling would bring you to ${money(target)}. ${
             ctx.equity >= target
-              ? `${now}, already past it: saving this sells everything at the engine's next check.`
+              ? `${now} at market prices, already past it: the engine sells at its next check if buyers pay enough to get there.`
               : `${now}, ${money(target - ctx.equity)} to go.`
           }`;
         },

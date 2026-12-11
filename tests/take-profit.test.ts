@@ -173,7 +173,8 @@ describe("take profit in the engine", () => {
     priceAt(0.81); // equity 800 + 405 = 1,205
     const stats = await housekeeping();
     expect(stats.tookProfit).toMatchObject({ sold: 1, left: 0, target: 1200 });
-    expect(stats.tookProfit!.equity).toBeCloseTo(1205, 6);
+    // What selling fetched (at the 80¢ bid), not the 1,205 equity at midpoints.
+    expect(stats.tookProfit!.equity).toBeCloseTo(1200, 6);
     expect(await openCount()).toBe(0);
     // Sold at the 80Â¢ bid: 800 + 500 Ã— 0.80 = 1,200 in cash.
     const state = await loadAccountState(db, account.id);
@@ -184,6 +185,45 @@ describe("take profit in the engine", () => {
     expect(tp.paused).toBe(true);
     // Doesn't fire again while paused.
     expect((await housekeeping()).tookProfit).toBeUndefined();
+  });
+
+  it("waits while selling would fetch less than the target, even if equity is past it", async () => {
+    const account = await seed();
+    await risk({ takeProfitPct: 0.2 });
+    priceAt(0.81); // equity 1,205 at the midpoint...
+    vi.mocked(clob.getBook).mockImplementation(async (id: string) => book(id, 0.7)); // ...bid 70¢
+    expect((await housekeeping()).tookProfit).toBeUndefined();
+    expect(await openCount()).toBe(1);
+    // Selling would fetch 800 + 500 × 0.70 = 1,150: shown on the card while it waits.
+    const tp = await loadTakeProfit(db, { takeProfitPct: 0.2 }, account);
+    expect(tp.waiting?.sellValue).toBeCloseTo(1150, 6);
+    expect(tp.waiting?.equity).toBeCloseTo(1205, 6);
+
+    // Buyers come back at 80¢: 800 + 400 = 1,200 reaches it, and it sells.
+    priceAt(0.81);
+    const stats = await housekeeping();
+    expect(stats.tookProfit?.sold).toBe(1);
+    expect(stats.tookProfit!.equity).toBeCloseTo(1200, 6);
+    expect(await openCount()).toBe(0);
+    expect((await loadTakeProfit(db, { takeProfitPct: 0.2 }, account)).waiting).toBeNull();
+  });
+
+  it("waits when nothing can sell, and clears waiting below the target", async () => {
+    const account = await seed();
+    await risk({ takeProfitPct: 0.2 });
+    priceAt(0.81);
+    vi.mocked(clob.getBook).mockImplementation(async (id: string) => ({
+      ...book(id, 0.8),
+      bids: [], // no buyers: it stays open, worth its mark
+    }));
+    // 800 cash + 500 × 0.81 marked = 1,205 ≥ 1,200, but nothing can sell: it waits.
+    expect((await housekeeping()).tookProfit).toBeUndefined();
+    expect(await openCount()).toBe(1);
+    expect((await loadTakeProfit(db, { takeProfitPct: 0.2 }, account)).waiting).not.toBeNull();
+
+    priceAt(0.5); // equity 1,050, under the target
+    await housekeeping();
+    expect((await loadTakeProfit(db, { takeProfitPct: 0.2 }, account)).waiting).toBeNull();
   });
 
   it("while paused, new buys are skipped as take_profit (with an explanation)", async () => {
@@ -310,6 +350,7 @@ describe("Paper page card", () => {
     paused: false,
     pausedAt: null,
     last: null,
+    waiting: null,
     then: "pause",
     equity: 1102,
     ...over,
