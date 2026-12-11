@@ -291,14 +291,14 @@ export const RISK_GROUPS: Group[] = [
         help: "What the engine does once it has sold everything.",
         options: [
           {
-            value: "pause",
-            label: "Pause copying",
-            help: "Copy no new buys until you press Resume copying on the Paper page. Keeps the profit.",
-          },
-          {
             value: "continue",
             label: "Keep copying",
             help: "Carry on copying. The next target is measured from your equity right after the sale.",
+          },
+          {
+            value: "pause",
+            label: "Pause copying",
+            help: "Copy no new buys until you press Resume copying on the Paper page. Keeps the profit.",
           },
         ],
         showIf: (v) => n(v, "takeProfitPct") > 0,

@@ -62,7 +62,7 @@ export const RiskConfigSchema = z
      * After taking profit — pause: copy no new buys until Resume is pressed (locks the
      *   profit in). continue: keep copying, with the next target measured from the new equity.
      */
-    takeProfitThen: z.enum(["pause", "continue"]).default("pause"),
+    takeProfitThen: z.enum(["pause", "continue"]).default("continue"),
     /**
      * Most copied buys into one open position (0 = no limit). Stops a burst of quick adds
      * from one trader stacking up a single market faster than you can react.

@@ -122,6 +122,7 @@ describe("take-profit status", () => {
 
   it("is off at 0 and the default; the target is measured from the starting balance", () => {
     expect(DEFAULT_RISK_CONFIG.takeProfitPct).toBe(0);
+    expect(DEFAULT_RISK_CONFIG.takeProfitThen).toBe("continue");
     expect(takeProfitStatus({ takeProfitPct: 0 }, account, empty)).toMatchObject({
       on: false,
       target: null,
@@ -168,7 +169,7 @@ describe("take profit in the engine", () => {
 
   it("sells everything at the target (equity 1,000 â†’ 1,200) and pauses copying", async () => {
     const account = await seed();
-    await risk({ takeProfitPct: 0.2 });
+    await risk({ takeProfitPct: 0.2, takeProfitThen: "pause" });
     priceAt(0.81); // equity 800 + 405 = 1,205
     const stats = await housekeeping();
     expect(stats.tookProfit).toMatchObject({ sold: 1, left: 0, target: 1200 });
@@ -187,7 +188,7 @@ describe("take profit in the engine", () => {
 
   it("while paused, new buys are skipped as take_profit (with an explanation)", async () => {
     await seed();
-    await risk({ takeProfitPct: 0.2 });
+    await risk({ takeProfitPct: 0.2, takeProfitThen: "pause" });
     priceAt(0.81);
     await housekeeping();
 
@@ -245,7 +246,7 @@ describe("take profit in the engine", () => {
 
   it("Resume re-arms from equity then: the next target is 20% above it", async () => {
     const account = await seed();
-    await risk({ takeProfitPct: 0.2 });
+    await risk({ takeProfitPct: 0.2, takeProfitThen: "pause" });
     priceAt(0.81);
     await housekeeping();
     const { equity } = await loadAccountState(db, account.id);
@@ -270,7 +271,7 @@ describe("take profit in the engine", () => {
 
   it("turning it off while paused resumes copying from equity then", async () => {
     const account = await seed();
-    await risk({ takeProfitPct: 0.2 });
+    await risk({ takeProfitPct: 0.2, takeProfitThen: "pause" });
     priceAt(0.81);
     await housekeeping();
     await risk({ takeProfitPct: 0 });
